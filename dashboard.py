@@ -220,12 +220,20 @@ TARGET_INDICES = [
 ]
 
 MODE_OPTIONS = {
+    "Dynamic Regime Router (Auto 0M / 2M / Cash)": "dynamic_router",
     "0M + 2M Blend (50/50 — Skip Month 2)": "0m_2m_blend",
     "Averaged Entry (1× at 0M, +1× at 2M, Hold to 3M)": "0m_2m_avg",
     "3-Month Staggered Hold (Equal 0M / 1M / 2M)": "3m_staggered",
     "Immediate Entry (0M Lag — 1-Month Hold)": "1m",
     "1-Month Delayed Entry (1M Lag)": "1m_lag",
     "2-Month Delayed Entry (2M Lag)": "2m_lag",
+}
+
+SHIELD_OPTIONS = {
+    "Simple 50-DMA Half (100% / 50%)": "50dma_half",
+    "None — Always 100% Invested": "none",
+    "3-Tier DMA Ladder (100% / 50% / 25%)": "3tier_100_50_25",
+    "Strict 50-DMA Cash (100% / 0%)": "50dma_cash",
 }
 
 # ---------------------------------------------------------------------------
@@ -238,6 +246,12 @@ with st.sidebar:
     period = st.selectbox("Evaluation Horizon", options=["5y", "10y", "15y"], index=2)
     top_n = st.select_slider("Constituent Selection (Worst N)", options=[3, 5, 10], value=5)
     rebalance_label = st.selectbox("Execution & Lag Model", options=list(MODE_OPTIONS.keys()), index=0)
+    shield_label = st.selectbox(
+        "DMA Risk Shield",
+        options=list(SHIELD_OPTIONS.keys()),
+        index=0,
+        help="Optional position-sizing shield based on Index vs. 50-DMA & 200-DMA. Choose 'None' to stay 100% invested.",
+    )
     weighting_label = st.radio(
         "Portfolio Weighting",
         options=["Equal Weight", "Inverse Volatility (20-Day)"],
@@ -272,6 +286,7 @@ with st.sidebar:
 
 weighting_val = "inv_vol" if "Inverse" in weighting_label else "equal"
 rebalance_val = MODE_OPTIONS[rebalance_label]
+shield_val = SHIELD_OPTIONS[shield_label]
 
 
 @st.cache_data(ttl=3600, show_spinner="Loading market history...")
@@ -307,6 +322,7 @@ for key, _, _, _ in TARGET_INDICES:
         rebalance_mode=rebalance_val,
         only_index_up=only_index_up,
         cost_bps_per_rebal=float(cost_bps),
+        dma_shield=shield_val,
     )
 
 
@@ -332,7 +348,7 @@ st.markdown(
         Comparative institutional analysis of monthly worst-performing constituents across
         <strong>NIFTY 50</strong>, <strong>S&amp;P 500</strong>, and <strong>NASDAQ 100</strong> —
         evaluating immediate (0M), delayed (1M / 2M), and averaged entry models
-        &nbsp;|&nbsp; Active View: <strong>Bottom {top_n}</strong> · <strong>{rebalance_label}</strong> · <strong>{cost_tag}</strong> · <strong>{period.upper()}</strong>
+        &nbsp;|&nbsp; Active View: <strong>Bottom {top_n}</strong> · <strong>{rebalance_label}</strong> · <strong>{shield_label}</strong> · <strong>{cost_tag}</strong> · <strong>{period.upper()}</strong>
     </div>
     """,
     unsafe_allow_html=True,
@@ -513,13 +529,54 @@ with tab_overview:
         hide_index=True,
     )
 
+def _render_advisory_box(regime: dict, chosen_model: str, chosen_shield: str, title_prefix: str = "Live"):
+    """Render a formal institutional advisory panel explaining router & DMA shield recommendations."""
+    if not regime:
+        return
+    eq_pct = int(round(regime["applied_scale"] * 100))
+    if chosen_model.startswith("Dynamic") and regime["recommended_lag"] is None:
+        eq_pct = 0
+    cash_pct = 100 - eq_pct
+    dma_status = "Below 200-DMA" if regime["below_200dma"] else ("Below 50-DMA" if regime["below_50dma"] else "Above 50-DMA")
+    st.markdown(
+        f"""
+        <div class="exec-card" style="border-top-color:#0F3D5E; margin-top:6px;">
+          <div class="exec-card-head">
+            <span class="exec-card-name">{title_prefix} Regime Advisory &amp; Risk Shield ({regime['entry_date']})</span>
+            <span class="exec-card-ticker">Prior 1M: {regime['prior_1m_ret']*100:+.2f}% · Streak: {regime['green_streak']}G · {dma_status}</span>
+          </div>
+          <div style="display:grid; grid-template-columns: repeat(3, 1fr); gap:16px;">
+            <div>
+              <div class="exec-metric-label">Recommended Entry Router</div>
+              <div class="exec-metric-val" style="font-size:1.05rem;">{regime['recommended_leg']}</div>
+              <div class="exec-metric-sub" style="font-family:Inter,sans-serif; margin-top:4px; line-height:1.4;">{regime['router_reason']}</div>
+            </div>
+            <div>
+              <div class="exec-metric-label">Recommended Risk Shield</div>
+              <div class="exec-metric-val" style="font-size:1.05rem;">{regime['recommended_shield']}</div>
+              <div class="exec-metric-sub" style="font-family:Inter,sans-serif; margin-top:4px; line-height:1.4;">{regime['shield_reason']}</div>
+            </div>
+            <div>
+              <div class="exec-metric-label">Your Active Deployment Choice</div>
+              <div class="exec-metric-val" style="font-size:1.05rem; color:#0F3D5E;">{eq_pct}% Equity · {cash_pct}% Cash</div>
+              <div class="exec-metric-sub" style="font-family:Inter,sans-serif; margin-top:4px; line-height:1.4;">
+                Model: <strong>{chosen_model}</strong><br/>Shield: <strong>{chosen_shield}</strong>
+              </div>
+            </div>
+          </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
 # === TAB 2: Portfolio Baskets (Live & Historical) ===
 with tab_live:
     st.markdown(
-        '<div class="section-header">Live Portfolio Baskets — All Entry Models</div>',
+        '<div class="section-header">Live Portfolio Baskets — Regime Advisory &amp; All Entry Models</div>',
         unsafe_allow_html=True,
     )
-    b_col1, b_col2 = st.columns([1.2, 1.8])
+    b_col1, b_col2, b_col3 = st.columns([1.0, 1.4, 1.2])
     live_key = b_col1.selectbox(
         "Index Universe",
         options=[k for k, _, _, _ in TARGET_INDICES],
@@ -527,12 +584,19 @@ with tab_live:
         key="live_basket_idx",
     )
     live_mode_label = b_col2.selectbox(
-        "Active Strategy Basket Model",
+        "Active Entry Model (Override Optional)",
         options=list(MODE_OPTIONS.keys()),
         index=list(MODE_OPTIONS.keys()).index(rebalance_label),
         key="live_basket_mode",
     )
+    live_shield_label = b_col3.selectbox(
+        "Active DMA Risk Shield (Override Optional)",
+        options=list(SHIELD_OPTIONS.keys()),
+        index=list(SHIELD_OPTIONS.keys()).index(shield_label),
+        key="live_basket_shield",
+    )
     live_mode_code = MODE_OPTIONS[live_mode_label]
+    live_shield_code = SHIELD_OPTIONS[live_shield_label]
     l_idx, l_const, _ = market_data[live_key]
     live_res = run_enhanced_monthly_strategy(
         l_idx,
@@ -542,17 +606,23 @@ with tab_live:
         rebalance_mode=live_mode_code,
         only_index_up=only_index_up,
         cost_bps_per_rebal=float(cost_bps),
+        dma_shield=live_shield_code,
     )
 
-    # Combined Active Portfolio Basket for the selected entry model
+    # Render Live Regime & Shield Recommendation Card
+    _render_advisory_box(live_res["live_regime"], live_mode_label, live_shield_label, title_prefix="Live")
+
+    # Combined Active Portfolio Basket for the selected entry model + shield
     comb_df = live_res["active_strategy_basket_df"]
     if not comb_df.empty:
         entry_d = comb_df["entry_date"].iloc[0]
         latest_d = comb_df["latest_date"].iloc[0]
+        eq_wt_sum = float(comb_df["portfolio_weight"].sum())
+        cash_wt = max(0.0, 1.0 - eq_wt_sum)
         port_mtd = float((comb_df["portfolio_weight"] * comb_df["mtd_ret"]).sum() * 100)
         st.markdown(
             f"**Combined Live Portfolio ({live_mode_label})** · Entered `{entry_d}` · As of `{latest_d}` · "
-            f"Weighted MTD Return: **`{port_mtd:+.2f}%`** · `{len(comb_df)}` Constituents"
+            f"Equity `{eq_wt_sum*100:.0f}%` / Cash `{cash_wt*100:.0f}%` · Weighted MTD: **`{port_mtd:+.2f}%`**"
         )
         disp_comb = pd.DataFrame(
             {
@@ -576,6 +646,8 @@ with tab_live:
             width="stretch",
             hide_index=True,
         )
+    else:
+        st.info("Active selection allocates **100% to Cash / Liquid Fund** this month (due to 4+ green-month pause or strict 50-DMA cash shield).")
 
     # Individual Leg Baskets: 0M, 1M Delayed, 2M Delayed, and Upcoming MTD Watchlist
     st.markdown(
@@ -652,7 +724,7 @@ with tab_live:
         "and realized stock-by-stock contribution under your chosen execution model."
     )
 
-    h_c1, h_c2, h_c3 = st.columns([1.1, 1.5, 1.0])
+    h_c1, h_c2, h_c3, h_c4 = st.columns([1.0, 1.35, 1.15, 0.9])
     hist_key = h_c1.selectbox(
         "Historical Index",
         options=[k for k, _, _, _ in TARGET_INDICES],
@@ -665,7 +737,14 @@ with tab_live:
         index=list(MODE_OPTIONS.keys()).index(rebalance_label),
         key="hist_basket_mode",
     )
+    hist_shield_label = h_c3.selectbox(
+        "Historical DMA Shield",
+        options=list(SHIELD_OPTIONS.keys()),
+        index=list(SHIELD_OPTIONS.keys()).index(shield_label),
+        key="hist_basket_shield",
+    )
     hist_mode_code = MODE_OPTIONS[hist_mode_label]
+    hist_shield_code = SHIELD_OPTIONS[hist_shield_label]
 
     h_idx, h_const, _ = market_data[hist_key]
     m_ends_hist = (
@@ -675,8 +754,8 @@ with tab_live:
         .sort_values()
     )
     available_months = [pd.Timestamp(d).strftime("%Y-%m") for d in m_ends_hist.values[3:-1]][::-1]
-    selected_hist_month = h_c3.selectbox(
-        "Entry Month-End (Held Next Month)",
+    selected_hist_month = h_c4.selectbox(
+        "Entry Month-End",
         options=available_months,
         index=0,
         key="hist_month_sel",
@@ -690,9 +769,12 @@ with tab_live:
         weighting=weighting_val,
         rebalance_mode=hist_mode_code,
         only_index_up=only_index_up,
+        dma_shield=hist_shield_code,
     )
 
     if h_meta:
+        _render_advisory_box(h_meta, hist_mode_label, hist_shield_label, title_prefix=f"Historical ({selected_hist_month})")
+
         mk1, mk2, mk3, mk4, mk5 = st.columns(5)
         mk1.metric("Holding Window", f"{h_meta['entry_date']}", f"→ {h_meta['exit_date']}")
         mk2.metric(
@@ -706,7 +788,7 @@ with tab_live:
             f"{h_meta['excess_vs_ew']*100:+.2f}% Alpha vs. EW",
         )
         mk4.metric("Index Return", f"{h_meta['index_ret']*100:+.2f}%")
-        mk5.metric("Active Positions", f"{h_meta['n_positions']}")
+        mk5.metric("Equity / Cash", f"{(1-h_meta['cash_weight'])*100:.0f}% / {h_meta['cash_weight']*100:.0f}%")
 
         if not h_basket_df.empty:
             hb_c1, hb_c2 = st.columns([1.45, 1.0])
@@ -758,7 +840,52 @@ with tab_live:
                 fig_cb.update_layout(**PLOTLY_LAYOUT, height=340, showlegend=False)
                 st.plotly_chart(fig_cb, width="stretch")
         else:
-            st.info("No active positions in this month (filtered out by Index-Up condition).")
+            st.info("No active equity positions in this month (100% Cash due to exhaustion pause or risk shield).")
+
+    # Full Historical Regime & Decision Log for all months
+    st.markdown(
+        f'<div class="section-header">All Historical Months — Router &amp; Risk Shield Decision Log ({INDICES[hist_key].name})</div>',
+        unsafe_allow_html=True,
+    )
+    hist_full_res = run_enhanced_monthly_strategy(
+        h_idx,
+        h_const,
+        top_n_worst=top_n,
+        weighting=weighting_val,
+        rebalance_mode=hist_mode_code,
+        only_index_up=only_index_up,
+        cost_bps_per_rebal=float(cost_bps),
+        dma_shield=hist_shield_code,
+    )
+    hm_df = hist_full_res["monthly_df"]
+    if not hm_df.empty:
+        log_disp = pd.DataFrame(
+            {
+                "Entry Mo": hm_df["entry_month"],
+                "Prior 1M Idx": (hm_df["prev_month_index_ret"] * 100).round(2),
+                "Streak": hm_df["green_streak"],
+                "50-DMA": hm_df["below_50dma"].map(lambda b: "Below 50-DMA" if b else "Above 50-DMA"),
+                "Rec. Leg": hm_df["recommended_leg"],
+                "Rec. Shield": hm_df["recommended_shield"],
+                "Exposure": (hm_df["applied_exposure"] * 100).round(0),
+                "Strategy Ret": (hm_df["strategy_ret"] * 100).round(2),
+                "Index Ret": (hm_df["benchmark_ret"] * 100).round(2),
+                "Router Rationale": hm_df["router_reason"],
+            }
+        ).iloc[::-1]
+        st.dataframe(
+            log_disp.style.map(_style_pct, subset=["Prior 1M Idx", "Strategy Ret", "Index Ret"]).format(
+                {
+                    "Prior 1M Idx": "{:+.2f}%",
+                    "Exposure": "{:.0f}%",
+                    "Strategy Ret": "{:+.2f}%",
+                    "Index Ret": "{:+.2f}%",
+                }
+            ),
+            width="stretch",
+            hide_index=True,
+            height=420,
+        )
 
 # === TAB 3: 15-Year Stock Repository ===
 with tab_repo:
@@ -936,6 +1063,7 @@ with tab_cal:
             rebalance_mode=code_m,
             only_index_up=only_index_up,
             cost_bps_per_rebal=float(cost_bps),
+            dma_shield=shield_val,
         )
         sm = r_m["strategy_metrics"]
         ew = r_m["ew_metrics"]

@@ -593,6 +593,114 @@ def run_monthly_contrarian_strategy(
     }
 
 
+def _evaluate_regime_at_month(
+    index_close: pd.Series,
+    rebal_dates: list,
+    i: int,
+    sma50: pd.Series,
+    sma200: pd.Series,
+    dma_shield: str = "none",
+) -> dict:
+    """Evaluate router leg recommendation, DMA shield recommendation, and reasons at rebal_dates[i]."""
+    entry_dt = pd.Timestamp(rebal_dates[i])
+    prev_dt = pd.Timestamp(rebal_dates[i - 1])
+    prior_1m = float(index_close.loc[entry_dt] / index_close.loc[prev_dt] - 1.0)
+
+    # Count consecutive green months ending at i
+    streak = 0
+    j = i
+    while j >= 1:
+        r_j = float(index_close.loc[rebal_dates[j]] / index_close.loc[rebal_dates[j - 1]] - 1.0)
+        if r_j > 0.0:
+            streak += 1
+            j -= 1
+        else:
+            break
+
+    price = float(index_close.loc[entry_dt])
+    s50 = float(sma50.loc[entry_dt]) if pd.notna(sma50.loc[entry_dt]) else price
+    s200 = float(sma200.loc[entry_dt]) if pd.notna(sma200.loc[entry_dt]) else price
+    below_50 = price < s50
+    below_200 = price < s200
+
+    # Router recommendation
+    if streak >= 4:
+        rec_leg = "CASH"
+        rec_lag = None
+        router_reason = (
+            f"Index closed green for {streak} consecutive months — rally exhaustion; "
+            f"historical 2M/blended returns turn negative, so pause to cash."
+        )
+    elif prior_1m <= -0.03:
+        rec_leg = "0M Immediate"
+        rec_lag = 0
+        router_reason = (
+            f"Prior month fell {prior_1m*100:+.2f}% (<= -3.0%) — sharp selloff creates fresh "
+            f"panic dislocation; immediate 0M laggards snap back hardest."
+        )
+    elif prior_1m >= 0.03:
+        rec_leg = "0M Immediate"
+        rec_lag = 0
+        router_reason = (
+            f"Prior month rallied {prior_1m*100:+.2f}% (>= +3.0%) — strong breakout triggers "
+            f"immediate catch-up in fresh 0M laggards."
+        )
+    else:
+        rec_leg = "2M Delayed"
+        rec_lag = 2
+        router_reason = (
+            f"Prior month moved {prior_1m*100:+.2f}% (quiet/sideways within ±3%) — no fresh panic; "
+            f"2M delayed laggards lead on quarterly re-accumulation."
+        )
+
+    # DMA Risk Shield recommendation & applied multiplier
+    if below_200:
+        rec_shield = "50% Half Size (or 25% Bear Tier)"
+        shield_reason = (
+            f"Index ({price:,.0f}) is below both 50-DMA ({s50:,.0f}) and 200-DMA ({s200:,.0f}) — "
+            f"bear regime with elevated crash risk; reduce exposure."
+        )
+    elif below_50:
+        rec_shield = "50% Half Size"
+        shield_reason = (
+            f"Index ({price:,.0f}) closed below 50-DMA ({s50:,.0f}) — 61% of major crash months "
+            f"started below 50-DMA; scale down to 50% to cut drawdown in half."
+        )
+    else:
+        rec_shield = "100% Full Size"
+        shield_reason = (
+            f"Index ({price:,.0f}) is above 50-DMA ({s50:,.0f}) — healthy trend regime; "
+            f"deploy full allocation."
+        )
+
+    if dma_shield == "50dma_half":
+        applied_scale = 0.50 if below_50 else 1.0
+    elif dma_shield == "3tier_100_50_25":
+        applied_scale = 0.25 if below_200 else (0.50 if below_50 else 1.0)
+    elif dma_shield == "50dma_cash":
+        applied_scale = 0.0 if below_50 else 1.0
+    else:
+        applied_scale = 1.0
+
+    return {
+        "entry_date": entry_dt.strftime("%Y-%m-%d"),
+        "entry_month": entry_dt.strftime("%Y-%m"),
+        "prior_1m_ret": prior_1m,
+        "green_streak": streak,
+        "index_price": price,
+        "sma50": s50,
+        "sma200": s200,
+        "below_50dma": below_50,
+        "below_200dma": below_200,
+        "recommended_leg": rec_leg,
+        "recommended_lag": rec_lag,
+        "router_reason": router_reason,
+        "recommended_shield": rec_shield,
+        "shield_reason": shield_reason,
+        "applied_scale": applied_scale,
+    }
+
+
 def run_enhanced_monthly_strategy(
     index_close: pd.Series,
     constituents_close: pd.DataFrame,
@@ -601,17 +709,26 @@ def run_enhanced_monthly_strategy(
     rebalance_mode: str = "1m",
     only_index_up: bool = False,
     cost_bps_per_rebal: float = 0.0,
+    dma_shield: str = "none",
 ) -> dict:
     """Monthly worst-performer strategy supporting Equal/Inverse-Vol weighting,
-    multiple lag/averaging modes, transaction costs, and Equal-Weight survivorship baseline.
+    static or dynamic lag/averaging modes, DMA risk shields, transaction costs,
+    and Equal-Weight survivorship baseline.
 
     rebalance_mode options:
-      - '1m': Immediate 0M Lag, 1-month hold (100% turnover/mo)
-      - '1m_lag': 1-Month Delayed entry (100% turnover/mo)
-      - '2m_lag': 2-Month Delayed entry (100% turnover/mo)
-      - '3m_staggered': All 3M Equal (1/3 each of 0M, 1M, 2M; ~33% turnover/mo)
-      - '0m_2m_blend': 50% 0M + 50% 2M (skip Month 2; 100% turnover/mo)
-      - '0m_2m_avg': Buy 1x@0M, hold Mo2, Avg +1x@2M, exit@3M (25% 0M + 25% 1M + 50% 2M; ~50% turnover/mo)
+      - 'dynamic_router': Auto-routes between 0M (|1M|>=3%), 2M (|1M|<3%), and CASH (4+ green months)
+      - '1m': Immediate 0M Lag, 1-month hold
+      - '1m_lag': 1-Month Delayed entry
+      - '2m_lag': 2-Month Delayed entry
+      - '3m_staggered': All 3M Equal (1/3 each of 0M, 1M, 2M)
+      - '0m_2m_blend': 50% 0M + 50% 2M (skip Month 2)
+      - '0m_2m_avg': Buy 1x@0M, hold Mo2, Avg +1x@2M, exit@3M
+
+    dma_shield options:
+      - 'none': Always 100% invested
+      - '50dma_half': 50% size when Index < 50-DMA
+      - '3tier_100_50_25': 100% > 50-DMA, 50% between 50 & 200-DMA, 25% < 200-DMA
+      - '50dma_cash': 0% cash when Index < 50-DMA
     """
     month_periods = index_close.index.to_period("M")
     month_ends = (
@@ -622,6 +739,8 @@ def run_enhanced_monthly_strategy(
     )
     rebal_dates = list(month_ends.values)
     vol20 = constituents_close.pct_change().rolling(20, min_periods=10).std()
+    sma50 = index_close.rolling(50, min_periods=30).mean()
+    sma200 = index_close.rolling(200, min_periods=100).mean()
 
     stk_fwd: Dict[str, pd.DataFrame] = {}
     idx_fwd: Dict[str, pd.Series] = {}
@@ -640,7 +759,6 @@ def run_enhanced_monthly_strategy(
         return pd.Series(1.0 / len(picks), index=picks)
 
     n_rebal = len(rebal_dates)
-    # Precompute each month-end's (picks, weights, prev_stk_rets, prev_idx_ret)
     cohort_info: Dict[int, dict] = {}
     for i in range(1, n_rebal - 1):
         prev_dt = pd.Timestamp(rebal_dates[i - 1])
@@ -667,8 +785,8 @@ def run_enhanced_monthly_strategy(
             "entry_dt": entry_dt,
         }
 
-    # Mode weights over (0M, 1M, 2M) cohorts and approximate monthly turnover factor
     mode_specs = {
+        "dynamic_router": (None, 1.0, 3),
         "1m": ([(0, 1.0)], 1.0, 1),
         "1m_lag": ([(1, 1.0)], 1.0, 2),
         "2m_lag": ([(2, 1.0)], 1.0, 3),
@@ -676,8 +794,8 @@ def run_enhanced_monthly_strategy(
         "0m_2m_blend": ([(0, 0.5), (2, 0.5)], 1.0, 3),
         "0m_2m_avg": ([(0, 0.25), (1, 0.25), (2, 0.50)], 0.5, 3),
     }
-    lag_weights, turnover_factor, start_i = mode_specs.get(rebalance_mode, ([(0, 1.0)], 1.0, 1))
-    monthly_cost = (cost_bps_per_rebal / 10000.0) * turnover_factor
+    static_lag_weights, turnover_factor, start_i = mode_specs.get(rebalance_mode, ([(0, 1.0)], 1.0, 1))
+    base_monthly_cost = (cost_bps_per_rebal / 10000.0) * turnover_factor
 
     monthly_rows: List[dict] = []
     trade_rows: List[dict] = []
@@ -685,6 +803,20 @@ def run_enhanced_monthly_strategy(
     for i in range(start_i, n_rebal - 1):
         entry_dt = pd.Timestamp(rebal_dates[i])
         exit_dt = pd.Timestamp(rebal_dates[i + 1])
+
+        regime = _evaluate_regime_at_month(index_close, rebal_dates, i, sma50, sma200, dma_shield)
+        scale = regime["applied_scale"]
+
+        if rebalance_mode == "dynamic_router":
+            if regime["recommended_lag"] is None:
+                active_lag_weights = []
+                used_leg_label = "CASH (4+ Green)"
+            else:
+                active_lag_weights = [(regime["recommended_lag"], 1.0)]
+                used_leg_label = regime["recommended_leg"]
+        else:
+            active_lag_weights = static_lag_weights
+            used_leg_label = rebalance_mode
 
         next_idx_ret = float(index_close.loc[exit_dt] / index_close.loc[entry_dt] - 1.0)
         next_stk_rets = (
@@ -696,51 +828,64 @@ def run_enhanced_monthly_strategy(
         active_tickers: List[str] = []
         any_active = False
 
-        for lag_m, cohort_w in lag_weights:
-            c = cohort_info[i - lag_m]
-            t_picks, t_w = c["picks"], c["weights"]
-            if len(t_picks) > 0:
-                valid_r = next_stk_rets.reindex(t_w.index).dropna()
-                if not valid_r.empty:
-                    norm_w = t_w.reindex(valid_r.index)
-                    norm_w = norm_w / norm_w.sum()
-                    port_ret += cohort_w * float((valid_r * norm_w).sum())
-                    any_active = True
-                    active_tickers.extend(
-                        f"{t.replace('.NS', '')}({lag_m}M)" if len(lag_weights) > 1 else t.replace(".NS", "")
-                        for t in valid_r.index
+        if scale > 0.0:
+            for lag_m, cohort_w in active_lag_weights:
+                c = cohort_info[i - lag_m]
+                t_picks, t_w = c["picks"], c["weights"]
+                if len(t_picks) > 0:
+                    valid_r = next_stk_rets.reindex(t_w.index).dropna()
+                    if not valid_r.empty:
+                        norm_w = t_w.reindex(valid_r.index)
+                        norm_w = norm_w / norm_w.sum()
+                        port_ret += scale * cohort_w * float((valid_r * norm_w).sum())
+                        any_active = True
+                        active_tickers.extend(
+                            f"{t.replace('.NS', '')}({lag_m}M)"
+                            if len(active_lag_weights) > 1
+                            else t.replace(".NS", "")
+                            for t in valid_r.index
+                        )
+
+        if any_active and base_monthly_cost > 0:
+            port_ret -= scale * base_monthly_cost
+
+        if active_lag_weights and scale > 0.0:
+            primary_lag = active_lag_weights[0][0]
+            prim = cohort_info[i - primary_lag]
+            for ticker in prim["picks"]:
+                t_row = {
+                    "entry_date": entry_dt,
+                    "exit_date": exit_dt,
+                    "ticker": ticker,
+                    "weight": float(prim["weights"].loc[ticker]) * scale,
+                    "prev_month_ret": float(prim["prev_stk_rets"].loc[ticker]),
+                    "held_1m_ret": float(next_stk_rets.get(ticker, np.nan)),
+                    "index_1m_ret": next_idx_ret,
+                }
+                for label in HORIZONS:
+                    s_f = stk_fwd[label].loc[entry_dt, ticker]
+                    i_f = idx_fwd[label].loc[entry_dt]
+                    t_row[f"fwd_{label}"] = float(s_f) if pd.notna(s_f) else np.nan
+                    t_row[f"alpha_{label}"] = (
+                        float(s_f - i_f) if (pd.notna(s_f) and pd.notna(i_f)) else np.nan
                     )
+                trade_rows.append(t_row)
 
-        if any_active and monthly_cost > 0:
-            port_ret -= monthly_cost
-
-        # Record primary cohort trades (lag 0 for blends/1m/3m, or the active lag for pure lagged modes)
-        primary_lag = lag_weights[0][0]
-        prim = cohort_info[i - primary_lag]
-        for ticker in prim["picks"]:
-            t_row = {
-                "entry_date": entry_dt,
-                "exit_date": exit_dt,
-                "ticker": ticker,
-                "weight": float(prim["weights"].loc[ticker]),
-                "prev_month_ret": float(prim["prev_stk_rets"].loc[ticker]),
-                "held_1m_ret": float(next_stk_rets.get(ticker, np.nan)),
-                "index_1m_ret": next_idx_ret,
-            }
-            for label in HORIZONS:
-                s_f = stk_fwd[label].loc[entry_dt, ticker]
-                i_f = idx_fwd[label].loc[entry_dt]
-                t_row[f"fwd_{label}"] = float(s_f) if pd.notna(s_f) else np.nan
-                t_row[f"alpha_{label}"] = (
-                    float(s_f - i_f) if (pd.notna(s_f) and pd.notna(i_f)) else np.nan
-                )
-            trade_rows.append(t_row)
-
+        effective_exposure = scale if (any_active and active_lag_weights) else 0.0
         monthly_rows.append(
             {
                 "entry_date": entry_dt,
                 "exit_date": exit_dt,
-                "prev_month_index_ret": cohort_info[i]["prev_idx_ret"],
+                "entry_month": regime["entry_month"],
+                "prev_month_index_ret": regime["prior_1m_ret"],
+                "green_streak": regime["green_streak"],
+                "below_50dma": regime["below_50dma"],
+                "recommended_leg": regime["recommended_leg"],
+                "router_reason": regime["router_reason"],
+                "recommended_shield": regime["recommended_shield"],
+                "shield_reason": regime["shield_reason"],
+                "used_leg": used_leg_label,
+                "applied_exposure": effective_exposure,
                 "n_stocks": len(active_tickers),
                 "tickers": ", ".join(active_tickers[:10])
                 + ("..." if len(active_tickers) > 10 else ""),
@@ -780,16 +925,23 @@ def run_enhanced_monthly_strategy(
             horizon_records.append({"horizon": label, **s_dict})
     horizon_summary = pd.DataFrame(horizon_records)
 
-    # Current active 0M, 1M-delayed, 2M-delayed picks, combined active basket, and MTD watchlist
+    # Current active 0M, 1M-delayed, 2M-delayed picks, live regime advisory, and MTD watchlist
     current_picks_df = pd.DataFrame()
     delayed_1m_picks_df = pd.DataFrame()
     delayed_2m_picks_df = pd.DataFrame()
     active_strategy_basket_df = pd.DataFrame()
     mtd_watchlist_df = pd.DataFrame()
+    live_regime: dict = {}
+
     if n_rebal >= 5:
         prev_end = pd.Timestamp(rebal_dates[-3])
         last_end = pd.Timestamp(rebal_dates[-2])
         latest_dt = pd.Timestamp(rebal_dates[-1])
+
+        live_regime = _evaluate_regime_at_month(
+            index_close, rebal_dates, n_rebal - 2, sma50, sma200, dma_shield
+        )
+        live_scale = live_regime["applied_scale"]
 
         prev_m_rets = (constituents_close.loc[last_end] / constituents_close.loc[prev_end] - 1.0).dropna()
         mtd_rets = (constituents_close.loc[latest_dt] / constituents_close.loc[last_end] - 1.0).dropna()
@@ -820,13 +972,22 @@ def run_enhanced_monthly_strategy(
         delayed_1m_picks_df = _make_lag_df(1)
         delayed_2m_picks_df = _make_lag_df(2)
 
-        # Build merged active portfolio basket for the selected rebalance_mode
+        if rebalance_mode == "dynamic_router":
+            live_legs = (
+                []
+                if live_regime["recommended_lag"] is None
+                else [(live_regime["recommended_lag"], 1.0)]
+            )
+        else:
+            live_legs = static_lag_weights
+
         leg_map = {0: current_picks_df, 1: delayed_1m_picks_df, 2: delayed_2m_picks_df}
         merged_rows = []
-        for lag_m, cohort_w in lag_weights:
-            df_l = leg_map[lag_m].copy()
-            df_l["portfolio_weight"] = df_l["weight"] * cohort_w
-            merged_rows.append(df_l)
+        if live_scale > 0.0:
+            for lag_m, cohort_w in live_legs:
+                df_l = leg_map[lag_m].copy()
+                df_l["portfolio_weight"] = df_l["weight"] * cohort_w * live_scale
+                merged_rows.append(df_l)
         if merged_rows:
             comb = pd.concat(merged_rows, ignore_index=True)
             active_strategy_basket_df = (
@@ -843,7 +1004,6 @@ def run_enhanced_monthly_strategy(
                 .sort_values("portfolio_weight", ascending=False)
             )
 
-        # MTD worst performers (live watchlist for upcoming month-end rebalance)
         mtd_picks = mtd_rets.sort_values().head(top_n_worst).index
         mtd_w = _compute_weights(mtd_picks, latest_dt)
         mtd_watchlist_df = pd.DataFrame(
@@ -865,6 +1025,7 @@ def run_enhanced_monthly_strategy(
         "strategy_metrics": strat_metrics,
         "ew_metrics": ew_metrics,
         "benchmark_metrics": bench_metrics,
+        "live_regime": live_regime,
         "current_picks_df": current_picks_df,
         "delayed_1m_picks_df": delayed_1m_picks_df,
         "delayed_2m_picks_df": delayed_2m_picks_df,
@@ -879,14 +1040,11 @@ def get_historical_month_basket(
     entry_month: str,
     top_n_worst: int = 5,
     weighting: str = "equal",
-    rebalance_mode: str = "0m_2m_blend",
+    rebalance_mode: str = "dynamic_router",
     only_index_up: bool = False,
+    dma_shield: str = "50dma_half",
 ) -> Tuple[dict, pd.DataFrame]:
-    """Reconstruct the exact portfolio basket that would have been held for a given historical month.
-
-    `entry_month` is in 'YYYY-MM' format (e.g. '2025-06' means entered at the end of 2025-06
-    and held through 2025-07).
-    """
+    """Reconstruct the exact portfolio basket and regime advisory for any historical month."""
     month_periods = index_close.index.to_period("M")
     month_ends = (
         pd.Series(index_close.index, index=index_close.index)
@@ -905,6 +1063,12 @@ def get_historical_month_basket(
         return {}, pd.DataFrame()
 
     vol20 = constituents_close.pct_change().rolling(20, min_periods=10).std()
+    sma50 = index_close.rolling(50, min_periods=30).mean()
+    sma200 = index_close.rolling(200, min_periods=100).mean()
+
+    regime = _evaluate_regime_at_month(index_close, rebal, i, sma50, sma200, dma_shield)
+    scale = regime["applied_scale"]
+
     entry_dt = pd.Timestamp(rebal[i])
     exit_dt = pd.Timestamp(rebal[i + 1])
 
@@ -920,51 +1084,55 @@ def get_historical_month_basket(
         "0m_2m_blend": [(0, 0.5), (2, 0.5)],
         "0m_2m_avg": [(0, 0.25), (1, 0.25), (2, 0.50)],
     }
-    lag_weights = mode_specs.get(rebalance_mode, [(0, 1.0)])
+    if rebalance_mode == "dynamic_router":
+        lag_weights = [] if regime["recommended_lag"] is None else [(regime["recommended_lag"], 1.0)]
+    else:
+        lag_weights = mode_specs.get(rebalance_mode, [(0, 1.0)])
 
     rows: List[dict] = []
-    for lag_m, cohort_w in lag_weights:
-        sig_start = pd.Timestamp(rebal[i - 1 - lag_m])
-        sig_end = pd.Timestamp(rebal[i - lag_m])
-        sig_idx_ret = float(index_close.loc[sig_end] / index_close.loc[sig_start] - 1.0)
-        if only_index_up and sig_idx_ret < 0.0:
-            continue
+    if scale > 0.0:
+        for lag_m, cohort_w in lag_weights:
+            sig_start = pd.Timestamp(rebal[i - 1 - lag_m])
+            sig_end = pd.Timestamp(rebal[i - lag_m])
+            sig_idx_ret = float(index_close.loc[sig_end] / index_close.loc[sig_start] - 1.0)
+            if only_index_up and sig_idx_ret < 0.0:
+                continue
 
-        sig_stk_rets = (constituents_close.loc[sig_end] / constituents_close.loc[sig_start] - 1.0).dropna()
-        candidates = sig_stk_rets[sig_stk_rets <= 0.0] if only_index_up else sig_stk_rets
-        picks = candidates.sort_values().head(top_n_worst).index
-        if len(picks) == 0:
-            continue
+            sig_stk_rets = (constituents_close.loc[sig_end] / constituents_close.loc[sig_start] - 1.0).dropna()
+            candidates = sig_stk_rets[sig_stk_rets <= 0.0] if only_index_up else sig_stk_rets
+            picks = candidates.sort_values().head(top_n_worst).index
+            if len(picks) == 0:
+                continue
 
-        if weighting == "inv_vol":
-            v = vol20.loc[sig_end].reindex(picks).replace(0, np.nan).dropna()
-            w = (1.0 / v) / (1.0 / v).sum() if len(v) == len(picks) else pd.Series(1.0 / len(picks), index=picks)
-        else:
-            w = pd.Series(1.0 / len(picks), index=picks)
+            if weighting == "inv_vol":
+                v = vol20.loc[sig_end].reindex(picks).replace(0, np.nan).dropna()
+                w = (1.0 / v) / (1.0 / v).sum() if len(v) == len(picks) else pd.Series(1.0 / len(picks), index=picks)
+            else:
+                w = pd.Series(1.0 / len(picks), index=picks)
 
-        for ticker in picks:
-            p_entry = float(constituents_close.loc[entry_dt, ticker])
-            p_exit = float(constituents_close.loc[exit_dt, ticker]) if pd.notna(constituents_close.loc[exit_dt, ticker]) else np.nan
-            held_r = float(next_stk_rets.get(ticker, np.nan))
-            pw = float(w.loc[ticker]) * cohort_w
-            rows.append(
-                {
-                    "ticker": ticker,
-                    "leg": f"{lag_m}M",
-                    "signal_month": sig_end.strftime("%Y-%m"),
-                    "signal_drop": float(sig_stk_rets.loc[ticker]),
-                    "entry_price": p_entry,
-                    "exit_price": p_exit,
-                    "portfolio_weight": pw,
-                    "held_ret": held_r,
-                    "contribution": pw * held_r if pd.notna(held_r) else 0.0,
-                }
-            )
+            for ticker in picks:
+                p_entry = float(constituents_close.loc[entry_dt, ticker])
+                p_exit = float(constituents_close.loc[exit_dt, ticker]) if pd.notna(constituents_close.loc[exit_dt, ticker]) else np.nan
+                held_r = float(next_stk_rets.get(ticker, np.nan))
+                pw = float(w.loc[ticker]) * cohort_w * scale
+                rows.append(
+                    {
+                        "ticker": ticker,
+                        "leg": f"{lag_m}M",
+                        "signal_month": sig_end.strftime("%Y-%m"),
+                        "signal_drop": float(sig_stk_rets.loc[ticker]),
+                        "entry_price": p_entry,
+                        "exit_price": p_exit,
+                        "portfolio_weight": pw,
+                        "held_ret": held_r,
+                        "contribution": pw * held_r if pd.notna(held_r) else 0.0,
+                    }
+                )
 
     basket_df = pd.DataFrame(rows)
     port_ret = float(basket_df["contribution"].sum()) if not basket_df.empty else 0.0
     meta = {
-        "entry_date": entry_dt.strftime("%Y-%m-%d"),
+        **regime,
         "exit_date": exit_dt.strftime("%Y-%m-%d"),
         "portfolio_ret": port_ret,
         "ew_ret": ew_ret,
@@ -972,5 +1140,6 @@ def get_historical_month_basket(
         "excess_vs_index": port_ret - idx_ret,
         "excess_vs_ew": port_ret - ew_ret,
         "n_positions": len(basket_df),
+        "cash_weight": max(0.0, 1.0 - (float(basket_df["portfolio_weight"].sum()) if not basket_df.empty else 0.0)),
     }
     return meta, basket_df
