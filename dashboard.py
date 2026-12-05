@@ -595,25 +595,32 @@ with tab_live:
         '<div class="section-header">Live Portfolio Baskets — Regime Advisory &amp; All Entry Models</div>',
         unsafe_allow_html=True,
     )
-    b_col1, b_col2, b_col3 = st.columns([1.0, 1.4, 1.2])
+    b_col1, b_col2, b_col3, b_col4 = st.columns([0.95, 1.25, 1.15, 1.15])
     live_key = b_col1.selectbox(
         "Index Universe",
         options=[k for k, _, _, _ in TARGET_INDICES],
         format_func=lambda k: f"{INDICES[k].name} ({INDICES[k].index_ticker})",
         key="live_basket_idx",
     )
-    live_mode_label = b_col2.selectbox(
-        "Active Entry Model (Override Optional)",
+    live_sel_label = b_col2.selectbox(
+        "Stock Selection Signal",
+        options=list(SELECTION_OPTIONS.keys()),
+        index=list(SELECTION_OPTIONS.keys()).index(selection_label),
+        key="live_basket_sel",
+    )
+    live_mode_label = b_col3.selectbox(
+        "Active Entry Model",
         options=list(MODE_OPTIONS.keys()),
         index=list(MODE_OPTIONS.keys()).index(rebalance_label),
         key="live_basket_mode",
     )
-    live_shield_label = b_col3.selectbox(
-        "Active DMA Risk Shield (Override Optional)",
+    live_shield_label = b_col4.selectbox(
+        "Active DMA Risk Shield",
         options=list(SHIELD_OPTIONS.keys()),
         index=list(SHIELD_OPTIONS.keys()).index(shield_label),
         key="live_basket_shield",
     )
+    live_sel_code = SELECTION_OPTIONS[live_sel_label]
     live_mode_code = MODE_OPTIONS[live_mode_label]
     live_shield_code = SHIELD_OPTIONS[live_shield_label]
     l_idx, l_const, l_vol, _ = market_data[live_key]
@@ -627,7 +634,7 @@ with tab_live:
         cost_bps_per_rebal=float(cost_bps),
         dma_shield=live_shield_code,
         constituents_volume=l_vol,
-        selection_mode=selection_val,
+        selection_mode=live_sel_code,
     )
 
     # Render Live Regime & Shield Recommendation Card
@@ -642,7 +649,7 @@ with tab_live:
         cash_wt = max(0.0, 1.0 - eq_wt_sum)
         port_mtd = float((comb_df["portfolio_weight"] * comb_df["mtd_ret"]).sum() * 100)
         st.markdown(
-            f"**Combined Live Portfolio ({live_mode_label} · {selection_label})** · Entered `{entry_d}` · As of `{latest_d}` · "
+            f"**Combined Live Portfolio ({live_mode_label} · {live_sel_label})** · Entered `{entry_d}` · As of `{latest_d}` · "
             f"Equity `{eq_wt_sum*100:.0f}%` / Cash `{cash_wt*100:.0f}%` · Weighted MTD: **`{port_mtd:+.2f}%`**"
         )
         disp_comb = pd.DataFrame(
@@ -750,25 +757,32 @@ with tab_live:
         "and realized stock-by-stock contribution under your chosen execution model."
     )
 
-    h_c1, h_c2, h_c3, h_c4 = st.columns([1.0, 1.35, 1.15, 0.9])
+    h_c1, h_c2, h_c3, h_c4, h_c5 = st.columns([0.9, 1.25, 1.15, 1.05, 0.85])
     hist_key = h_c1.selectbox(
         "Historical Index",
         options=[k for k, _, _, _ in TARGET_INDICES],
         format_func=lambda k: f"{INDICES[k].name} ({INDICES[k].index_ticker})",
         key="hist_basket_idx",
     )
-    hist_mode_label = h_c2.selectbox(
+    hist_sel_label = h_c2.selectbox(
+        "Historical Stock Selection",
+        options=list(SELECTION_OPTIONS.keys()),
+        index=list(SELECTION_OPTIONS.keys()).index(selection_label),
+        key="hist_basket_sel",
+    )
+    hist_mode_label = h_c3.selectbox(
         "Historical Entry Strategy",
         options=list(MODE_OPTIONS.keys()),
         index=list(MODE_OPTIONS.keys()).index(rebalance_label),
         key="hist_basket_mode",
     )
-    hist_shield_label = h_c3.selectbox(
+    hist_shield_label = h_c4.selectbox(
         "Historical DMA Shield",
         options=list(SHIELD_OPTIONS.keys()),
         index=list(SHIELD_OPTIONS.keys()).index(shield_label),
         key="hist_basket_shield",
     )
+    hist_sel_code = SELECTION_OPTIONS[hist_sel_label]
     hist_mode_code = MODE_OPTIONS[hist_mode_label]
     hist_shield_code = SHIELD_OPTIONS[hist_shield_label]
 
@@ -780,7 +794,7 @@ with tab_live:
         .sort_values()
     )
     available_months = [pd.Timestamp(d).strftime("%Y-%m") for d in m_ends_hist.values[3:-1]][::-1]
-    selected_hist_month = h_c4.selectbox(
+    selected_hist_month = h_c5.selectbox(
         "Entry Month-End",
         options=available_months,
         index=0,
@@ -797,7 +811,7 @@ with tab_live:
         only_index_up=only_index_up,
         dma_shield=hist_shield_code,
         constituents_volume=h_vol,
-        selection_mode=selection_val,
+        selection_mode=hist_sel_code,
     )
 
     if h_meta:
@@ -874,7 +888,7 @@ with tab_live:
 
     # Full Historical Regime & Decision Log for all months
     st.markdown(
-        f'<div class="section-header">All Historical Months — Router &amp; Risk Shield Decision Log ({INDICES[hist_key].name})</div>',
+        f'<div class="section-header">All Historical Months — Router &amp; Risk Shield Decision Log ({INDICES[hist_key].name} · {hist_sel_label})</div>',
         unsafe_allow_html=True,
     )
     hist_full_res = run_enhanced_monthly_strategy(
@@ -887,7 +901,7 @@ with tab_live:
         cost_bps_per_rebal=float(cost_bps),
         dma_shield=hist_shield_code,
         constituents_volume=h_vol,
-        selection_mode=selection_val,
+        selection_mode=hist_sel_code,
     )
     hm_df = hist_full_res["monthly_df"]
     if not hm_df.empty:
@@ -926,9 +940,23 @@ with tab_repo:
         unsafe_allow_html=True,
     )
     st.caption(
-        "Complete historical archive of monthly worst-performing constituents (180 months per index) with realized returns "
-        "under 0M immediate entry, 1M delayed entry, 2M delayed entry, 3M hold, and 0M+2M averaged entry."
+        "Complete historical archive of monthly worst-performing constituents (180 months × Bottom 10 per index). "
+        "Toggle between Standard Bottom N (ranked by raw 1M drop) and Volume Capitulation (top N highest 21D/126D RelVol within each month's Bottom 10)."
     )
+
+    REPO_SEL_MODES = [
+        "Standard Bottom N (Raw 1M Drop)",
+        "Volume Capitulation (Highest RelVol in Bottom 10)",
+    ]
+    default_repo_sel_idx = 0 if selection_val == "raw" else 1
+    repo_sel_mode = st.radio(
+        "Repository Stock Selection Mode",
+        options=REPO_SEL_MODES,
+        index=default_repo_sel_idx,
+        horizontal=True,
+        key="repo_sel_mode",
+    )
+    use_cap_repo = repo_sel_mode.startswith("Volume Capitulation")
 
     f1, f2, f3, f4, f5 = st.columns([1.2, 1.3, 1.0, 1.1, 1.3])
     repo_idx_key = f1.selectbox(
@@ -938,18 +966,29 @@ with tab_repo:
         key="repo_idx_sel",
     )
     sub_repo = repo_master_df[repo_master_df["index_key"] == repo_idx_key].copy()
+    if "cap_rank" not in sub_repo.columns:
+        sub_repo["cap_rank"] = sub_repo["rank"]
+    if "rel_vol" not in sub_repo.columns:
+        sub_repo["rel_vol"] = np.nan
 
     min_yr, max_yr = int(sub_repo["year"].min()), int(sub_repo["year"].max())
     yr_range = f2.slider("Year Range", min_value=min_yr, max_value=max_yr, value=(min_yr, max_yr))
-    max_rank = f3.selectbox("Rank Cutoff", options=[3, 5, 10], index=1, format_func=lambda r: f"Bottom {r}")
+    cutoff_label = "Top N by RelVol (in Bottom 10)" if use_cap_repo else "Rank Cutoff"
+    max_rank = f3.selectbox(
+        cutoff_label,
+        options=[3, 5, 10],
+        index=1,
+        format_func=lambda r: (f"Top {r} RelVol" if use_cap_repo else f"Bottom {r}"),
+    )
     all_months = ["All Months"] + sorted(sub_repo["signal_month"].unique().tolist(), reverse=True)
     chosen_month = f4.selectbox("Signal Month", options=all_months)
     ticker_query = f5.text_input("Filter by Ticker", placeholder="e.g. TCS, INFY, NVDA").strip().upper()
 
+    rank_col = "cap_rank" if use_cap_repo else "rank"
     filtered = sub_repo[
         (sub_repo["year"] >= yr_range[0])
         & (sub_repo["year"] <= yr_range[1])
-        & (sub_repo["rank"] <= max_rank)
+        & (sub_repo[rank_col] <= max_rank)
     ].copy()
     if chosen_month != "All Months":
         filtered = filtered[filtered["signal_month"] == chosen_month]
@@ -991,6 +1030,7 @@ with tab_repo:
                 ],
             }
         )
+        mode_tag = f"Volume Capitulation Top {max_rank} of Bottom 10" if use_cap_repo else f"Standard Bottom {max_rank}"
         fig_rb = px.bar(
             avg_bars,
             x="Entry Model",
@@ -998,17 +1038,20 @@ with tab_repo:
             text=avg_bars["Mean Return (%)"].map(lambda x: f"{x:+.2f}%"),
             color="Hit Rate (%)",
             color_continuous_scale=["#94A3B8", "#0F3D5E", "#047857"],
-            title=f"Realized Return & Hit Rate Across Entry Timings ({len(filtered):,} Records)",
+            title=f"Realized Return & Hit Rate — {mode_tag} ({len(filtered):,} Records)",
         )
         fig_rb.update_traces(textposition="outside")
         fig_rb.update_layout(**PLOTLY_LAYOUT, height=320)
         st.plotly_chart(fig_rb, width="stretch")
 
+    sort_col_disp = "Cap Rank" if use_cap_repo else "Drop Rank"
     disp_repo = pd.DataFrame(
         {
             "Signal Month": filtered["signal_month"],
-            "Rank": filtered["rank"],
+            "Cap Rank": filtered["cap_rank"],
+            "Drop Rank": filtered["rank"],
             "Ticker": filtered["ticker"],
+            "RelVol": filtered["rel_vol"].round(2),
             "Signal Price": filtered["signal_price"],
             "Signal Drop": (filtered["signal_month_ret"] * 100).round(2),
             "0M Buy": (filtered["ret_0m"] * 100).round(2),
@@ -1017,12 +1060,12 @@ with tab_repo:
             "3M Hold": (filtered["ret_3m_hold"] * 100).round(2),
             "0M+2M Avg": (filtered["ret_avg_0m_2m"] * 100).round(2),
         }
-    ).sort_values(["Signal Month", "Rank"], ascending=[False, True])
+    ).sort_values(["Signal Month", sort_col_disp], ascending=[False, True])
 
     pct_cols = ["Signal Drop", "0M Buy", "1M Lag", "2M Lag", "3M Hold", "0M+2M Avg"]
     st.dataframe(
         disp_repo.style.map(_style_pct, subset=pct_cols).format(
-            {"Signal Price": "{:,.2f}", **{c: "{:+.2f}%" for c in pct_cols}}, na_rep="—"
+            {"RelVol": "{:.2f}×", "Signal Price": "{:,.2f}", **{c: "{:+.2f}%" for c in pct_cols}}, na_rep="—"
         ),
         width="stretch",
         hide_index=True,
@@ -1172,23 +1215,44 @@ with tab_freq:
         '<div class="section-header">15-Year Constituent Frequency &amp; Realized Rebound Attribution</div>',
         unsafe_allow_html=True,
     )
-    fq1, fq2 = st.columns(2)
+    fq1, fq2, fq3 = st.columns([1.0, 1.4, 0.9])
     freq_key = fq1.selectbox(
         "Index Universe",
         options=["NIFTY_50", "SP_500", "NASDAQ_100"],
         format_func=lambda k: INDICES[k].name,
         key="freq_idx_sel",
     )
-    freq_rank = fq2.selectbox("Rank Cutoff", options=[3, 5, 10], index=1, format_func=lambda r: f"Bottom {r}", key="freq_rk")
+    freq_sel_mode = fq2.selectbox(
+        "Selection Mode",
+        options=[
+            "Standard Bottom N (Raw 1M Drop)",
+            "Volume Capitulation (Highest RelVol in Bottom 10)",
+        ],
+        index=(0 if selection_val == "raw" else 1),
+        key="freq_sel_mode",
+    )
+    use_cap_freq = freq_sel_mode.startswith("Volume Capitulation")
+    freq_rank = fq3.selectbox(
+        "Top N by RelVol" if use_cap_freq else "Rank Cutoff",
+        options=[3, 5, 10],
+        index=1,
+        format_func=lambda r: (f"Top {r} RelVol" if use_cap_freq else f"Bottom {r}"),
+        key="freq_rk",
+    )
 
-    fsub = repo_master_df[
-        (repo_master_df["index_key"] == freq_key) & (repo_master_df["rank"] <= freq_rank)
-    ].copy()
+    f_base = repo_master_df[repo_master_df["index_key"] == freq_key].copy()
+    if "cap_rank" not in f_base.columns:
+        f_base["cap_rank"] = f_base["rank"]
+    if "rel_vol" not in f_base.columns:
+        f_base["rel_vol"] = np.nan
+    freq_rank_col = "cap_rank" if use_cap_freq else "rank"
+    fsub = f_base[f_base[freq_rank_col] <= freq_rank].copy()
 
     agg = (
         fsub.groupby("ticker")
         .agg(
             appearances=("signal_month", "count"),
+            avg_rel_vol=("rel_vol", "mean"),
             avg_drop=("signal_month_ret", "mean"),
             avg_0m=("ret_0m", "mean"),
             win_0m=("ret_0m", lambda s: (s.dropna() > 0).mean() if s.notna().any() else np.nan),
@@ -1202,6 +1266,7 @@ with tab_freq:
 
     top_freq = agg.head(15).copy()
     top_freq["Mean 0M Bounce (%)"] = (top_freq["avg_0m"] * 100).round(2)
+    freq_tag = f"Volume Capitulation Top {freq_rank} of Bottom 10" if use_cap_freq else f"Standard Bottom {freq_rank}"
     fig_fq = px.bar(
         top_freq,
         x="ticker",
@@ -1209,8 +1274,8 @@ with tab_freq:
         color="Mean 0M Bounce (%)",
         color_continuous_scale=["#B91C1C", "#CBD5E1", "#047857"],
         color_continuous_midpoint=0.0,
-        title=f"Most Frequent Monthly Laggards — {INDICES[freq_key].name} (15Y, Bottom {freq_rank})",
-        labels={"ticker": "Constituent", "appearances": "Months in Bottom N"},
+        title=f"Most Frequent Monthly Laggards — {INDICES[freq_key].name} (15Y, {freq_tag})",
+        labels={"ticker": "Constituent", "appearances": "Months Selected"},
     )
     fig_fq.update_layout(**PLOTLY_LAYOUT, height=350)
     st.plotly_chart(fig_fq, width="stretch")
@@ -1218,7 +1283,8 @@ with tab_freq:
     disp_agg = pd.DataFrame(
         {
             "Ticker": agg["ticker"],
-            "Months in Bottom N": agg["appearances"],
+            "Months Selected": agg["appearances"],
+            "Mean RelVol": agg["avg_rel_vol"].round(2),
             "Mean Signal Drop": (agg["avg_drop"] * 100).round(2),
             "Mean 0M Return": (agg["avg_0m"] * 100).round(2),
             "0M Hit Rate": (agg["win_0m"] * 100).round(1),
@@ -1232,6 +1298,7 @@ with tab_freq:
             _style_pct, subset=["Mean Signal Drop", "Mean 0M Return", "Mean 1M Lag", "Mean 2M Lag", "Mean 3M Hold"]
         ).format(
             {
+                "Mean RelVol": "{:.2f}×",
                 "Mean Signal Drop": "{:+.2f}%",
                 "Mean 0M Return": "{:+.2f}%",
                 "0M Hit Rate": "{:.1f}%",

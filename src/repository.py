@@ -8,7 +8,7 @@ from typing import Dict, List, Tuple
 import numpy as np
 import pandas as pd
 
-from src.constituents import INDICES, fetch_index_and_constituents
+from src.constituents import INDICES, fetch_index_and_constituents_with_volume
 
 REPO_DIR = Path(__file__).resolve().parent.parent / "repository"
 
@@ -17,10 +17,11 @@ def build_monthly_worst_repository(
     index_key: str,
     index_close: pd.Series,
     constituents_close: pd.DataFrame,
+    constituents_volume: pd.DataFrame | None = None,
     top_n: int = 10,
 ) -> pd.DataFrame:
     """Build a complete month-by-month repository of worst-performing stocks
-    with their 0M (immediate), 1M-delayed, 2M-delayed, and 3M-hold performance.
+    with their RelVol, Capitulation Rank, and 0M / 1M-lag / 2M-lag / 3M-hold performance.
     """
     month_periods = index_close.index.to_period("M")
     month_ends = (
@@ -33,8 +34,12 @@ def build_monthly_worst_repository(
     n_rebal = len(rebal)
     index_name = INDICES[index_key].name
 
+    rel_vol_df = None
+    if constituents_volume is not None and not constituents_volume.empty:
+        v = constituents_volume.replace(0, np.nan)
+        rel_vol_df = v.rolling(21, min_periods=10).mean() / v.rolling(126, min_periods=40).mean()
+
     rows: List[dict] = []
-    # Loop over every completed signal month (rebal[i-1] -> rebal[i])
     for i in range(1, n_rebal):
         prev_dt = pd.Timestamp(rebal[i - 1])
         sig_dt = pd.Timestamp(rebal[i])
@@ -44,6 +49,17 @@ def build_monthly_worst_repository(
             constituents_close.loc[sig_dt] / constituents_close.loc[prev_dt] - 1.0
         ).dropna()
         worst = sig_stk_rets.sort_values().head(top_n)
+
+        # Compute RelVol and Capitulation Rank (1 = highest RelVol among the Bottom 10)
+        rv_map: Dict[str, float] = {}
+        if rel_vol_df is not None and sig_dt in rel_vol_df.index:
+            rv_s = rel_vol_df.loc[sig_dt].reindex(worst.index)
+            for t_k, rv_v in rv_s.items():
+                rv_map[t_k] = float(rv_v) if pd.notna(rv_v) else np.nan
+        rv_ranked = (
+            pd.Series({t_k: rv_map.get(t_k, np.nan) for t_k in worst.index})
+            .rank(ascending=False, method="first")
+        )
 
         # Future month-end dates if available
         dt_1 = pd.Timestamp(rebal[i + 1]) if (i + 1) < n_rebal else None
@@ -65,12 +81,12 @@ def build_monthly_worst_repository(
             ret_1m_lag = (p2 / p1 - 1.0) if (pd.notna(p2) and pd.notna(p1) and p1 > 0) else np.nan
             ret_2m_lag = (p3 / p2 - 1.0) if (pd.notna(p3) and pd.notna(p2) and p2 > 0) else np.nan
             ret_3m_hold = (p3 / p0 - 1.0) if (pd.notna(p3) and p0 > 0) else np.nan
-            # Buy 1 unit at p0 (0M) + 1 unit at p2 (2M), sell both at p3 (3M)
             if pd.notna(p3) and pd.notna(p2) and p0 > 0 and p2 > 0:
                 ret_avg_0m_2m = 0.5 * (p3 / p0 - 1.0) + 0.5 * (p3 / p2 - 1.0)
             else:
                 ret_avg_0m_2m = np.nan
 
+            c_rk = rv_ranked.get(ticker, np.nan)
             rows.append(
                 {
                     "index_key": index_key,
@@ -79,9 +95,11 @@ def build_monthly_worst_repository(
                     "signal_month": sig_dt.strftime("%Y-%m"),
                     "signal_date": sig_dt.strftime("%Y-%m-%d"),
                     "rank": rank,
+                    "cap_rank": int(c_rk) if pd.notna(c_rk) else rank,
                     "ticker": ticker,
                     "signal_price": round(p0, 2),
                     "signal_month_ret": float(sig_ret),
+                    "rel_vol": round(rv_map[ticker], 3) if pd.notna(rv_map.get(ticker, np.nan)) else np.nan,
                     "index_signal_ret": sig_idx_ret,
                     "buy_0m_date": sig_dt.strftime("%Y-%m-%d"),
                     "exit_0m_date": dt_1.strftime("%Y-%m-%d") if dt_1 is not None else "",
@@ -110,14 +128,16 @@ def generate_all_repositories(
     top_n: int = 10,
     use_cache: bool = True,
 ) -> Dict[str, pd.DataFrame]:
-    """Generate and persist 15-year worst-performers CSV repositories for all target indices."""
+    """Generate and persist 15-year worst-performers CSV repositories with RelVol & Cap Rank."""
     REPO_DIR.mkdir(parents=True, exist_ok=True)
     repos: Dict[str, pd.DataFrame] = {}
     all_frames: List[pd.DataFrame] = []
 
     for key in index_keys:
-        idx, const, _ = fetch_index_and_constituents(key, period=period, use_cache=use_cache)
-        df = build_monthly_worst_repository(key, idx, const, top_n=top_n)
+        idx, const, vol, _ = fetch_index_and_constituents_with_volume(
+            key, period=period, use_cache=use_cache
+        )
+        df = build_monthly_worst_repository(key, idx, const, constituents_volume=vol, top_n=top_n)
         out_path = REPO_DIR / f"{key.lower()}_{period}_worst_performers.csv"
         df.to_csv(out_path, index=False)
         repos[key] = df
