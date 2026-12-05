@@ -1,0 +1,335 @@
+"""Index definitions, constituent lists, and cached Yahoo Finance data fetcher."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+import json
+from pathlib import Path
+from typing import Dict, List, Tuple
+
+import pandas as pd
+import yfinance as yf
+
+DATA_DIR = Path(__file__).resolve().parent.parent / "data"
+
+
+@dataclass(frozen=True)
+class IndexConfig:
+    """Configuration for a market index and its constituent tickers."""
+
+    key: str
+    name: str
+    index_ticker: str
+    constituents: Tuple[str, ...]
+
+
+NIFTY_50_TICKERS: Tuple[str, ...] = (
+    "RELIANCE.NS",
+    "TCS.NS",
+    "HDFCBANK.NS",
+    "ICICIBANK.NS",
+    "BHARTIARTL.NS",
+    "INFY.NS",
+    "SBIN.NS",
+    "LT.NS",
+    "ITC.NS",
+    "HINDUNILVR.NS",
+    "AXISBANK.NS",
+    "KOTAKBANK.NS",
+    "BAJFINANCE.NS",
+    "MARUTI.NS",
+    "SUNPHARMA.NS",
+    "TITAN.NS",
+    "ASIANPAINT.NS",
+    "M&M.NS",
+    "NTPC.NS",
+    "POWERGRID.NS",
+    "ULTRACEMCO.NS",
+    "TATAMOTORS.NS",
+    "TATASTEEL.NS",
+    "JSWSTEEL.NS",
+    "HCLTECH.NS",
+    "WIPRO.NS",
+    "TECHM.NS",
+    "ADANIENT.NS",
+    "ADANIPORTS.NS",
+    "ONGC.NS",
+    "COALINDIA.NS",
+    "BAJAJFINSV.NS",
+    "NESTLEIND.NS",
+    "GRASIM.NS",
+    "INDUSINDBK.NS",
+    "CIPLA.NS",
+    "DRREDDY.NS",
+    "APOLLOHOSP.NS",
+    "EICHERMOT.NS",
+    "HEROMOTOCO.NS",
+    "HINDALCO.NS",
+    "SBILIFE.NS",
+    "HDFCLIFE.NS",
+    "BRITANNIA.NS",
+    "TRENT.NS",
+    "BEL.NS",
+    "SHRIRAMFIN.NS",
+    "BPCL.NS",
+    "TATACONSUM.NS",
+    "BAJAJ-AUTO.NS",
+)
+
+BANK_NIFTY_TICKERS: Tuple[str, ...] = (
+    "HDFCBANK.NS",
+    "ICICIBANK.NS",
+    "SBIN.NS",
+    "AXISBANK.NS",
+    "KOTAKBANK.NS",
+    "INDUSINDBK.NS",
+    "BANKBARODA.NS",
+    "PNB.NS",
+    "FEDERALBNK.NS",
+    "IDFCFIRSTB.NS",
+    "AUBANK.NS",
+    "CANBK.NS",
+)
+
+NIFTY_NEXT_50_TICKERS: Tuple[str, ...] = (
+    "ABB.NS",
+    "ADANIENSOL.NS",
+    "ADANIGREEN.NS",
+    "ADANIPOWER.NS",
+    "AMBUJACEM.NS",
+    "ATGL.NS",
+    "BAJAJHLDNG.NS",
+    "BANKBARODA.NS",
+    "BERGEPAINT.NS",
+    "BHEL.NS",
+    "BOSCHLTD.NS",
+    "CANBK.NS",
+    "CGPOWER.NS",
+    "CHOLAFIN.NS",
+    "COLPAL.NS",
+    "DABUR.NS",
+    "DLF.NS",
+    "DMART.NS",
+    "GAIL.NS",
+    "GODREJCP.NS",
+    "HAL.NS",
+    "HAVELLS.NS",
+    "HDFCAMC.NS",
+    "ICICIGI.NS",
+    "ICICIPRULI.NS",
+    "INDHOTEL.NS",
+    "INDIGO.NS",
+    "IOC.NS",
+    "IRCTC.NS",
+    "IRFC.NS",
+    "JINDALSTEL.NS",
+    "JIOFIN.NS",
+    "JSWENERGY.NS",
+    "LICI.NS",
+    "LODHA.NS",
+    "LTIM.NS",
+    "MARICO.NS",
+    "MOTHERSON.NS",
+    "NAUKRI.NS",
+    "NHPC.NS",
+    "PFC.NS",
+    "PIDILITIND.NS",
+    "PNB.NS",
+    "RECLTD.NS",
+    "SHREECEM.NS",
+    "SIEMENS.NS",
+    "TATAPOWER.NS",
+    "TORNTPHARM.NS",
+    "TVSMOTOR.NS",
+    "UNITDSPR.NS",
+    "VBL.NS",
+    "VEDL.NS",
+    "ZYDUSLIFE.NS",
+)
+
+NIFTY_100_TICKERS: Tuple[str, ...] = tuple(
+    dict.fromkeys(NIFTY_50_TICKERS + NIFTY_NEXT_50_TICKERS)
+)
+
+NIFTY_ALPHA_LOWVOL_30_TICKERS: Tuple[str, ...] = (
+    "APOLLOHOSP.NS",
+    "ASIANPAINT.NS",
+    "BAJAJ-AUTO.NS",
+    "BHARTIARTL.NS",
+    "BRITANNIA.NS",
+    "COALINDIA.NS",
+    "CUMMINSIND.NS",
+    "EICHERMOT.NS",
+    "FEDERALBNK.NS",
+    "GRASIM.NS",
+    "HINDALCO.NS",
+    "ICICIBANK.NS",
+    "JSWSTEEL.NS",
+    "LUPIN.NS",
+    "MARICO.NS",
+    "MARUTI.NS",
+    "MFSL.NS",
+    "NESTLEIND.NS",
+    "NTPC.NS",
+    "PIDILITIND.NS",
+    "RELIANCE.NS",
+    "SBIN.NS",
+    "SBILIFE.NS",
+    "SUNPHARMA.NS",
+    "TATACONSUM.NS",
+    "TITAN.NS",
+    "TORNTPHARM.NS",
+    "TVSMOTOR.NS",
+    "ULTRACEMCO.NS",
+    "ZYDUSLIFE.NS",
+)
+
+SP_100_TICKERS: Tuple[str, ...] = (
+    "AAPL", "ABBV", "ABT", "ACN", "ADBE", "AMAT", "AMD", "AMGN", "AMT", "AMZN",
+    "ANET", "AVGO", "AXP", "BA", "BAC", "BKNG", "BLK", "BMY", "BNY", "BRK-B",
+    "C", "CAT", "CMCSA", "COF", "COP", "COST", "CRM", "CSCO", "CVS", "CVX",
+    "DE", "DELL", "DHR", "DIS", "DUK", "EMR", "FDX", "GD", "GE", "GEV",
+    "GILD", "GM", "GOOG", "GOOGL", "GS", "HD", "IBM", "INTC", "INTU", "ISRG",
+    "JNJ", "JPM", "KO", "LIN", "LLY", "LMT", "LOW", "LRCX", "MA", "MCD",
+    "MDLZ", "MDT", "META", "MMM", "MO", "MRK", "MS", "MSFT", "MU", "NEE",
+    "NFLX", "NOW", "NVDA", "ORCL", "PANW", "PEP", "PFE", "PG", "PLTR", "PM",
+    "QCOM", "RTX", "SBUX", "SCHW", "SNDK", "SO", "T", "TMO", "TMUS", "TSLA",
+    "TXN", "UBER", "UNH", "UNP", "UPS", "USB", "V", "VZ", "WFC", "WMT", "XOM",
+)
+
+
+def _load_ticker_json(filename: str) -> Tuple[str, ...]:
+    path = DATA_DIR / filename
+    if path.exists():
+        return tuple(json.loads(path.read_text(encoding="utf-8")))
+    return ()
+
+
+SP_500_TICKERS: Tuple[str, ...] = _load_ticker_json("sp500_tickers.json")
+NASDAQ_100_TICKERS: Tuple[str, ...] = _load_ticker_json("nasdaq100_tickers.json")
+
+INDICES: Dict[str, IndexConfig] = {
+    "NIFTY_50": IndexConfig(
+        key="NIFTY_50",
+        name="NIFTY 50",
+        index_ticker="^NSEI",
+        constituents=NIFTY_50_TICKERS,
+    ),
+    "SP_100": IndexConfig(
+        key="SP_100",
+        name="S&P 100",
+        index_ticker="^OEX",
+        constituents=SP_100_TICKERS,
+    ),
+    "SP_500": IndexConfig(
+        key="SP_500",
+        name="S&P 500",
+        index_ticker="^GSPC",
+        constituents=SP_500_TICKERS,
+    ),
+    "NASDAQ_100": IndexConfig(
+        key="NASDAQ_100",
+        name="NASDAQ 100",
+        index_ticker="^NDX",
+        constituents=NASDAQ_100_TICKERS,
+    ),
+    "NIFTY_ALPHA_LOWVOL_30": IndexConfig(
+        key="NIFTY_ALPHA_LOWVOL_30",
+        name="NIFTY Alpha Low-Vol 30",
+        index_ticker="ALPL30IETF.NS",
+        constituents=NIFTY_ALPHA_LOWVOL_30_TICKERS,
+    ),
+    "NIFTY_100": IndexConfig(
+        key="NIFTY_100",
+        name="NIFTY 100",
+        index_ticker="^CNX100",
+        constituents=NIFTY_100_TICKERS,
+    ),
+    "BANK_NIFTY": IndexConfig(
+        key="BANK_NIFTY",
+        name="Bank NIFTY",
+        index_ticker="^NSEBANK",
+        constituents=BANK_NIFTY_TICKERS,
+    ),
+}
+
+
+def _extract_close_prices(raw: pd.DataFrame, tickers: List[str]) -> pd.DataFrame:
+    """Extract adjusted close price DataFrame from yfinance output."""
+    if raw.empty:
+        return pd.DataFrame()
+
+    if isinstance(raw.columns, pd.MultiIndex):
+        level_0 = raw.columns.get_level_values(0)
+        if "Close" in level_0:
+            closes = raw["Close"].copy()
+        elif "Adj Close" in level_0:
+            closes = raw["Adj Close"].copy()
+        else:
+            raise ValueError("Neither 'Close' nor 'Adj Close' found in downloaded data.")
+    else:
+        col = "Close" if "Close" in raw.columns else "Adj Close"
+        closes = raw[[col]].copy()
+        closes.columns = tickers[:1]
+
+    if isinstance(closes, pd.Series):
+        closes = closes.to_frame(name=tickers[0])
+
+    closes.index = pd.to_datetime(closes.index).tz_localize(None)
+    closes = closes.sort_index()
+    return closes
+
+
+def fetch_index_and_constituents(
+    index_key: str,
+    period: str = "5y",
+    use_cache: bool = True,
+    cache_max_age_hours: int = 12,
+) -> Tuple[pd.Series, pd.DataFrame, List[str]]:
+    """Fetch daily close prices for the index and its constituents.
+
+    Returns:
+        (index_series, constituents_df, dropped_tickers)
+    """
+    if index_key not in INDICES:
+        raise ValueError(f"Unknown index_key '{index_key}'. Choose from {list(INDICES.keys())}")
+
+    cfg = INDICES[index_key]
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    cache_path = DATA_DIR / f"{index_key}_{period}.pkl"
+
+    if use_cache and cache_path.exists():
+        mtime = datetime.fromtimestamp(cache_path.stat().st_mtime)
+        if datetime.now() - mtime < timedelta(hours=cache_max_age_hours):
+            cached = pd.read_pickle(cache_path)
+            return cached["index"], cached["constituents"], cached["dropped"]
+
+    all_tickers = [cfg.index_ticker] + list(cfg.constituents)
+    raw = yf.download(
+        tickers=all_tickers,
+        period=period,
+        interval="1d",
+        auto_adjust=True,
+        progress=False,
+        threads=True,
+    )
+    closes = _extract_close_prices(raw, all_tickers)
+    if cfg.index_ticker not in closes.columns:
+        raise RuntimeError(f"Failed to download index ticker {cfg.index_ticker}")
+
+    index_series = closes[cfg.index_ticker].dropna()
+    const_df = closes.drop(columns=[cfg.index_ticker], errors="ignore")
+    const_df = const_df.reindex(index_series.index)
+
+    # Drop tickers that are completely empty or have >50% missing data
+    min_valid = max(30, int(len(index_series) * 0.5))
+    valid_cols = [c for c in const_df.columns if const_df[c].notna().sum() >= min_valid]
+    dropped = [c for c in cfg.constituents if c not in valid_cols]
+    const_df = const_df[valid_cols].ffill(limit=5)
+
+    pd.to_pickle(
+        {"index": index_series, "constituents": const_df, "dropped": dropped},
+        cache_path,
+    )
+    return index_series, const_df, dropped

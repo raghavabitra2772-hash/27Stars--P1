@@ -1,0 +1,976 @@
+"""Core quantitative engine for Index-Constituent Divergence & Correlation analysis."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+import pandas as pd
+from scipy import stats
+
+HORIZONS: Dict[str, int] = {
+    "1W": 5,
+    "2W": 10,
+    "4W": 21,
+    "2M": 42,
+    "3M": 63,
+    "6M": 126,
+}
+
+BEHAVIOR_ORDER: List[str] = ["Moved Up", "Consolidated", "Fell Down"]
+CORR_REGIME_ORDER: List[str] = [
+    "Inverse Corr",
+    "Low / Moderate Corr",
+    "High Positive Corr",
+]
+
+
+@dataclass(frozen=True)
+class AnalysisConfig:
+    """Parameters controlling event detection, classification, and correlation regimes."""
+
+    event_window: int = 5
+    index_up_threshold: float = 0.02
+    index_down_threshold: float = -0.02
+    stock_consolidation_band: float = 0.005
+    corr_window: int = 20
+    inverse_corr_threshold: float = -0.10
+    high_corr_threshold: float = 0.60
+    cooldown_days: int = 5
+
+
+def classify_stock_behavior(ret: float, band: float) -> str:
+    """Classify a constituent's return over the event window."""
+    if pd.isna(ret):
+        return "Unknown"
+    if ret > band:
+        return "Moved Up"
+    if ret < -band:
+        return "Fell Down"
+    return "Consolidated"
+
+
+def classify_corr_regime(corr: float, inv_thresh: float, high_thresh: float) -> str:
+    """Classify rolling correlation into Inverse, Low/Moderate, or High Positive."""
+    if pd.isna(corr):
+        return "Unknown"
+    if corr < inv_thresh:
+        return "Inverse Corr"
+    if corr > high_thresh:
+        return "High Positive Corr"
+    return "Low / Moderate Corr"
+
+
+def detect_index_events(
+    index_event_ret: pd.Series,
+    up_threshold: float,
+    down_threshold: float,
+    cooldown_days: int,
+) -> pd.DataFrame:
+    """Detect non-overlapping Index Up and Index Down events."""
+    events = []
+    last_event_idx = -cooldown_days - 1
+
+    for i, (dt, ret) in enumerate(index_event_ret.items()):
+        if pd.isna(ret):
+            continue
+        if i - last_event_idx < cooldown_days:
+            continue
+
+        if ret >= up_threshold:
+            events.append({"date": dt, "index_direction": "Index Up", "index_event_ret": float(ret)})
+            last_event_idx = i
+        elif ret <= down_threshold:
+            events.append({"date": dt, "index_direction": "Index Down", "index_event_ret": float(ret)})
+            last_event_idx = i
+
+    return pd.DataFrame(events)
+
+
+def build_event_panel(
+    index_close: pd.Series,
+    constituents_close: pd.DataFrame,
+    config: AnalysisConfig,
+) -> pd.DataFrame:
+    """Build a long-format panel of all (event_date, constituent) observations and forward returns."""
+    idx_event_ret = index_close.pct_change(config.event_window)
+    stk_event_ret = constituents_close.pct_change(config.event_window)
+
+    daily_idx_ret = index_close.pct_change()
+    daily_stk_ret = constituents_close.pct_change()
+    min_periods = max(10, config.corr_window // 2)
+    rolling_corr = daily_stk_ret.rolling(config.corr_window, min_periods=min_periods).corr(
+        daily_idx_ret
+    )
+
+    events_meta = detect_index_events(
+        idx_event_ret,
+        up_threshold=config.index_up_threshold,
+        down_threshold=config.index_down_threshold,
+        cooldown_days=config.cooldown_days,
+    )
+    if events_meta.empty:
+        return pd.DataFrame()
+
+    # Precompute forward returns for all horizons (strictly shift(-h))
+    stk_fwd: Dict[str, pd.DataFrame] = {}
+    idx_fwd: Dict[str, pd.Series] = {}
+    for label, h in HORIZONS.items():
+        stk_fwd[label] = constituents_close.shift(-h) / constituents_close - 1.0
+        idx_fwd[label] = index_close.shift(-h) / index_close - 1.0
+
+    rows: List[dict] = []
+    tickers = list(constituents_close.columns)
+
+    for _, ev in events_meta.iterrows():
+        dt = ev["date"]
+        idx_dir = ev["index_direction"]
+        idx_ret = ev["index_event_ret"]
+
+        stk_rets_at_dt = stk_event_ret.loc[dt]
+        corrs_at_dt = rolling_corr.loc[dt]
+
+        for ticker in tickers:
+            s_ret = stk_rets_at_dt.get(ticker, np.nan)
+            s_corr = corrs_at_dt.get(ticker, np.nan)
+            if pd.isna(s_ret) or pd.isna(s_corr):
+                continue
+
+            row = {
+                "date": dt,
+                "index_direction": idx_dir,
+                "index_event_ret": idx_ret,
+                "ticker": ticker,
+                "stock_event_ret": float(s_ret),
+                "stock_behavior": classify_stock_behavior(
+                    float(s_ret), config.stock_consolidation_band
+                ),
+                "rolling_corr": float(s_corr),
+                "corr_regime": classify_corr_regime(
+                    float(s_corr),
+                    config.inverse_corr_threshold,
+                    config.high_corr_threshold,
+                ),
+            }
+            for label in HORIZONS:
+                s_f = stk_fwd[label].loc[dt, ticker]
+                i_f = idx_fwd[label].loc[dt]
+                row[f"fwd_{label}"] = float(s_f) if pd.notna(s_f) else np.nan
+                row[f"idx_fwd_{label}"] = float(i_f) if pd.notna(i_f) else np.nan
+                row[f"alpha_{label}"] = (
+                    float(s_f - i_f) if (pd.notna(s_f) and pd.notna(i_f)) else np.nan
+                )
+            rows.append(row)
+
+    return pd.DataFrame(rows)
+
+
+def _compute_group_horizon_stats(series_ret: pd.Series, series_alpha: pd.Series) -> dict:
+    """Compute summary statistics for a single (group, horizon) slice."""
+    valid_mask = series_ret.notna() & series_alpha.notna()
+    r = series_ret[valid_mask].to_numpy(dtype=float)
+    a = series_alpha[valid_mask].to_numpy(dtype=float)
+    n = len(r)
+    if n == 0:
+        return {
+            "n": 0,
+            "mean_ret": np.nan,
+            "median_ret": np.nan,
+            "win_rate": np.nan,
+            "mean_alpha": np.nan,
+            "beat_index_rate": np.nan,
+            "std_ret": np.nan,
+            "return_risk_ratio": np.nan,
+            "p_value": np.nan,
+        }
+
+    std_r = float(np.std(r, ddof=1)) if n > 1 else np.nan
+    mean_r = float(np.mean(r))
+    if n > 2 and std_r and std_r > 1e-12:
+        _, p_val = stats.ttest_1samp(r, 0.0, alternative="two-sided")
+        p_val = float(p_val)
+    else:
+        p_val = np.nan
+
+    return {
+        "n": int(n),
+        "mean_ret": mean_r,
+        "median_ret": float(np.median(r)),
+        "win_rate": float(np.mean(r > 0.0)),
+        "mean_alpha": float(np.mean(a)),
+        "beat_index_rate": float(np.mean(a > 0.0)),
+        "std_ret": std_r,
+        "return_risk_ratio": float(mean_r / std_r) if (std_r and std_r > 1e-12) else np.nan,
+        "p_value": p_val,
+    }
+
+
+def summarize_by_groups(events_df: pd.DataFrame, group_cols: List[str]) -> pd.DataFrame:
+    """Aggregate forward return and alpha statistics across all 6 horizons for arbitrary groupings."""
+    if events_df.empty:
+        return pd.DataFrame()
+
+    records: List[dict] = []
+    for keys, grp in events_df.groupby(group_cols, observed=True):
+        if not isinstance(keys, tuple):
+            keys = (keys,)
+        base = dict(zip(group_cols, keys))
+        for label in HORIZONS:
+            stats_dict = _compute_group_horizon_stats(
+                grp[f"fwd_{label}"], grp[f"alpha_{label}"]
+            )
+            records.append({**base, "horizon": label, **stats_dict})
+
+    out = pd.DataFrame(records)
+    if not out.empty:
+        out["horizon"] = pd.Categorical(
+            out["horizon"], categories=list(HORIZONS.keys()), ordered=True
+        )
+    return out
+
+
+def compute_indicator_series(
+    index_close: pd.Series,
+    constituents_close: pd.DataFrame,
+    config: AnalysisConfig,
+) -> pd.DataFrame:
+    """Compute daily Index-Constituent Divergence & Correlation indicator series."""
+    idx_ret = index_close.pct_change(config.event_window)
+    stk_ret = constituents_close.pct_change(config.event_window)
+
+    daily_idx = index_close.pct_change()
+    daily_stk = constituents_close.pct_change()
+    min_periods = max(10, config.corr_window // 2)
+    rolling_corr = daily_stk.rolling(config.corr_window, min_periods=min_periods).corr(daily_idx)
+
+    valid_stk = stk_ret.notna()
+    n_valid = valid_stk.sum(axis=1).replace(0, np.nan)
+
+    pct_up = (stk_ret > config.stock_consolidation_band).sum(axis=1) / n_valid
+    pct_down = (stk_ret < -config.stock_consolidation_band).sum(axis=1) / n_valid
+    pct_flat = (
+        (stk_ret >= -config.stock_consolidation_band)
+        & (stk_ret <= config.stock_consolidation_band)
+    ).sum(axis=1) / n_valid
+
+    valid_corr = rolling_corr.notna()
+    n_corr = valid_corr.sum(axis=1).replace(0, np.nan)
+    avg_corr = rolling_corr.mean(axis=1)
+    pct_inverse = (rolling_corr < config.inverse_corr_threshold).sum(axis=1) / n_corr
+    pct_high_corr = (rolling_corr > config.high_corr_threshold).sum(axis=1) / n_corr
+
+    # Breadth net score: % Up - % Down (ranges -1 to +1)
+    net_breadth = pct_up - pct_down
+
+    df = pd.DataFrame(
+        {
+            "index_close": index_close,
+            "index_event_ret": idx_ret,
+            "pct_moved_up": pct_up,
+            "pct_consolidated": pct_flat,
+            "pct_fell_down": pct_down,
+            "net_breadth": net_breadth,
+            "avg_rolling_corr": avg_corr,
+            "pct_inverse_corr": pct_inverse,
+            "pct_high_corr": pct_high_corr,
+        },
+        index=index_close.index,
+    )
+    return df.dropna(subset=["index_close"])
+
+
+def scan_current_opportunities(
+    index_close: pd.Series,
+    constituents_close: pd.DataFrame,
+    events_df: pd.DataFrame,
+    config: AnalysisConfig,
+) -> Tuple[dict, pd.DataFrame]:
+    """Evaluate the latest market bar and match each stock against historical edge."""
+    idx_ret_series = index_close.pct_change(config.event_window)
+    stk_ret_df = constituents_close.pct_change(config.event_window)
+
+    daily_idx = index_close.pct_change()
+    daily_stk = constituents_close.pct_change()
+    min_periods = max(10, config.corr_window // 2)
+    rolling_corr = daily_stk.rolling(config.corr_window, min_periods=min_periods).corr(daily_idx)
+
+    latest_dt = index_close.index[-1]
+    latest_idx_ret = float(idx_ret_series.iloc[-1])
+
+    if latest_idx_ret >= config.index_up_threshold:
+        idx_regime = "Index Up"
+    elif latest_idx_ret <= config.index_down_threshold:
+        idx_regime = "Index Down"
+    else:
+        idx_regime = "Index Up" if latest_idx_ret >= 0 else "Index Down"
+
+    latest_info = {
+        "date": latest_dt,
+        "index_close": float(index_close.iloc[-1]),
+        "index_event_ret": latest_idx_ret,
+        "triggered_up": latest_idx_ret >= config.index_up_threshold,
+        "triggered_down": latest_idx_ret <= config.index_down_threshold,
+        "reference_regime": idx_regime,
+    }
+
+    # Precompute historical lookup tables
+    if not events_df.empty:
+        detailed_stats = summarize_by_groups(
+            events_df, ["index_direction", "stock_behavior", "corr_regime"]
+        )
+        fallback_stats = summarize_by_groups(
+            events_df, ["index_direction", "stock_behavior"]
+        )
+    else:
+        detailed_stats = pd.DataFrame()
+        fallback_stats = pd.DataFrame()
+
+    rows: List[dict] = []
+    for ticker in constituents_close.columns:
+        s_ret = stk_ret_df.loc[latest_dt, ticker]
+        s_corr = rolling_corr.loc[latest_dt, ticker]
+        if pd.isna(s_ret) or pd.isna(s_corr):
+            continue
+
+        behavior = classify_stock_behavior(float(s_ret), config.stock_consolidation_band)
+        corr_reg = classify_corr_regime(
+            float(s_corr), config.inverse_corr_threshold, config.high_corr_threshold
+        )
+
+        # Determine qualitative signal label
+        if corr_reg == "Inverse Corr" or (
+            (idx_regime == "Index Up" and behavior == "Fell Down")
+            or (idx_regime == "Index Down" and behavior == "Moved Up")
+        ):
+            signal = "Inverse / Divergence"
+        elif corr_reg == "High Positive Corr" and (
+            (idx_regime == "Index Up" and behavior == "Moved Up")
+            or (idx_regime == "Index Down" and behavior == "Fell Down")
+        ):
+            signal = "High-Corr Alignment"
+        elif behavior == "Consolidated":
+            signal = "Consolidation Watch"
+        else:
+            signal = "Neutral"
+
+        row: dict = {
+            "ticker": ticker,
+            "last_price": float(constituents_close.loc[latest_dt, ticker]),
+            "stock_event_ret": float(s_ret),
+            "stock_behavior": behavior,
+            "rolling_corr": float(s_corr),
+            "corr_regime": corr_reg,
+            "signal": signal,
+        }
+
+        # Attach historical win rate & mean return for key horizons
+        best_horizon: Optional[str] = None
+        best_score = -np.inf
+
+        for label in HORIZONS:
+            hist_match = pd.DataFrame()
+            if not detailed_stats.empty:
+                hist_match = detailed_stats[
+                    (detailed_stats["index_direction"] == idx_regime)
+                    & (detailed_stats["stock_behavior"] == behavior)
+                    & (detailed_stats["corr_regime"] == corr_reg)
+                    & (detailed_stats["horizon"] == label)
+                    & (detailed_stats["n"] >= 10)
+                ]
+            if hist_match.empty and not fallback_stats.empty:
+                hist_match = fallback_stats[
+                    (fallback_stats["index_direction"] == idx_regime)
+                    & (fallback_stats["stock_behavior"] == behavior)
+                    & (fallback_stats["horizon"] == label)
+                ]
+
+            if not hist_match.empty:
+                rec = hist_match.iloc[0]
+                row[f"hist_mean_{label}"] = float(rec["mean_ret"])
+                row[f"hist_win_{label}"] = float(rec["win_rate"])
+                row[f"hist_alpha_{label}"] = float(rec["mean_alpha"])
+                score = float(rec["mean_alpha"]) if pd.notna(rec["mean_alpha"]) else -np.inf
+                if score > best_score:
+                    best_score = score
+                    best_horizon = label
+            else:
+                row[f"hist_mean_{label}"] = np.nan
+                row[f"hist_win_{label}"] = np.nan
+                row[f"hist_alpha_{label}"] = np.nan
+
+        row["best_horizon"] = best_horizon or "-"
+        row["best_hist_alpha"] = best_score if best_horizon else np.nan
+        rows.append(row)
+
+    scan_df = pd.DataFrame(rows)
+    if not scan_df.empty:
+        scan_df = scan_df.sort_values(by="best_hist_alpha", ascending=False, na_position="last")
+    return latest_info, scan_df
+
+
+def _compute_portfolio_metrics(monthly_returns: pd.Series) -> dict:
+    """Compute CAGR, Total Return, Volatility, Sharpe, and Max Drawdown from monthly returns."""
+    if monthly_returns.empty:
+        return {
+            "total_return": 0.0,
+            "cagr": 0.0,
+            "ann_vol": 0.0,
+            "sharpe": 0.0,
+            "max_drawdown": 0.0,
+            "win_months_pct": 0.0,
+        }
+
+    equity = (1.0 + monthly_returns).cumprod()
+    total_ret = float(equity.iloc[-1] - 1.0)
+    n_months = len(monthly_returns)
+    years = n_months / 12.0
+    cagr = float(equity.iloc[-1] ** (1.0 / years) - 1.0) if years > 0 else 0.0
+    ann_vol = float(monthly_returns.std(ddof=1) * np.sqrt(12)) if n_months > 1 else 0.0
+    ann_mean = float(monthly_returns.mean() * 12)
+    sharpe = float(ann_mean / ann_vol) if ann_vol > 1e-12 else 0.0
+
+    peak = equity.cummax()
+    dd = equity / peak - 1.0
+    max_dd = float(dd.min())
+    win_pct = float((monthly_returns > 0).mean())
+
+    return {
+        "total_return": total_ret,
+        "cagr": cagr,
+        "ann_vol": ann_vol,
+        "sharpe": sharpe,
+        "max_drawdown": max_dd,
+        "win_months_pct": win_pct,
+    }
+
+
+def run_monthly_contrarian_strategy(
+    index_close: pd.Series,
+    constituents_close: pd.DataFrame,
+    min_index_up: float = 0.0,
+    max_stock_ret: float = 0.0,
+    top_n_worst: Optional[int] = None,
+    idle_mode: str = "cash",
+    hold_days: Optional[int] = None,
+) -> dict:
+    """Backtest buying constituent stocks that fell during a month when the index rose.
+
+    At the end of each calendar month m-1 (i.e. start of month m):
+      - Check if index return in month m-1 >= min_index_up.
+      - Select constituents whose return in month m-1 <= max_stock_ret
+        (optionally taking only the worst `top_n_worst` performers).
+      - Record forward returns over 1W..6M and simulate a monthly-rebalanced portfolio.
+      - If `hold_days` is provided (e.g. 10 for 2 weeks), exit after `hold_days` trading days
+        and hold cash for the remainder of the month; otherwise hold until next month-end.
+    """
+    # Map each calendar month to its last available trading date
+    month_periods = index_close.index.to_period("M")
+    month_end_dates = (
+        pd.Series(index_close.index, index=index_close.index)
+        .groupby(month_periods)
+        .last()
+        .sort_values()
+    )
+    # Exclude the current incomplete/final month if we don't have a next month end yet
+    rebalance_dates = list(month_end_dates.values)
+    if len(rebalance_dates) < 3:
+        return {
+            "trades_df": pd.DataFrame(),
+            "horizon_summary": pd.DataFrame(),
+            "monthly_df": pd.DataFrame(),
+            "strategy_metrics": _compute_portfolio_metrics(pd.Series(dtype=float)),
+            "benchmark_metrics": _compute_portfolio_metrics(pd.Series(dtype=float)),
+        }
+
+    # Precompute daily-indexed forward returns for 1W..6M
+    stk_fwd: Dict[str, pd.DataFrame] = {}
+    idx_fwd: Dict[str, pd.Series] = {}
+    for label, h in HORIZONS.items():
+        stk_fwd[label] = constituents_close.shift(-h) / constituents_close - 1.0
+        idx_fwd[label] = index_close.shift(-h) / index_close - 1.0
+
+    trade_rows: List[dict] = []
+    monthly_rows: List[dict] = []
+
+    for i in range(1, len(rebalance_dates) - 1):
+        prev_dt = pd.Timestamp(rebalance_dates[i - 1])
+        entry_dt = pd.Timestamp(rebalance_dates[i])
+        next_month_dt = pd.Timestamp(rebalance_dates[i + 1])
+
+        if hold_days is not None and hold_days > 0:
+            entry_pos = index_close.index.get_loc(entry_dt)
+            exit_pos = min(entry_pos + hold_days, len(index_close) - 1)
+            exit_dt = pd.Timestamp(index_close.index[exit_pos])
+        else:
+            exit_dt = next_month_dt
+
+        prev_idx_ret = float(index_close.loc[entry_dt] / index_close.loc[prev_dt] - 1.0)
+        next_idx_ret = float(index_close.loc[next_month_dt] / index_close.loc[entry_dt] - 1.0)
+        hold_idx_ret = float(index_close.loc[exit_dt] / index_close.loc[entry_dt] - 1.0)
+
+        prev_stk_rets = constituents_close.loc[entry_dt] / constituents_close.loc[prev_dt] - 1.0
+        next_stk_rets = constituents_close.loc[exit_dt] / constituents_close.loc[entry_dt] - 1.0
+
+        qualified = prev_idx_ret >= min_index_up
+        selected_tickers: List[str] = []
+
+        if qualified:
+            fallen = prev_stk_rets[prev_stk_rets <= max_stock_ret].dropna().sort_values()
+            if top_n_worst is not None and top_n_worst > 0:
+                fallen = fallen.head(top_n_worst)
+            selected_tickers = list(fallen.index)
+
+            for ticker in selected_tickers:
+                row = {
+                    "entry_date": entry_dt,
+                    "exit_date": exit_dt,
+                    "ticker": ticker,
+                    "prev_month_index_ret": prev_idx_ret,
+                    "prev_month_stock_ret": float(fallen.loc[ticker]),
+                    "next_month_stock_ret": float(next_stk_rets.get(ticker, np.nan)),
+                    "next_month_index_ret": next_idx_ret,
+                }
+                for label in HORIZONS:
+                    s_f = stk_fwd[label].loc[entry_dt, ticker]
+                    i_f = idx_fwd[label].loc[entry_dt]
+                    row[f"fwd_{label}"] = float(s_f) if pd.notna(s_f) else np.nan
+                    row[f"alpha_{label}"] = (
+                        float(s_f - i_f) if (pd.notna(s_f) and pd.notna(i_f)) else np.nan
+                    )
+                trade_rows.append(row)
+
+        if selected_tickers:
+            port_ret = float(next_stk_rets[selected_tickers].dropna().mean())
+            active = True
+        else:
+            port_ret = (hold_idx_ret if hold_days else next_idx_ret) if idle_mode == "index" else 0.0
+            active = False
+
+        monthly_rows.append(
+            {
+                "entry_date": entry_dt,
+                "exit_date": exit_dt,
+                "prev_month_index_ret": prev_idx_ret,
+                "qualified": qualified,
+                "active_trade": active,
+                "n_stocks": len(selected_tickers),
+                "tickers": ", ".join(t.replace(".NS", "") for t in selected_tickers[:8])
+                + ("..." if len(selected_tickers) > 8 else ""),
+                "strategy_ret": port_ret,
+                "benchmark_ret": next_idx_ret,
+                "excess_ret": port_ret - next_idx_ret,
+            }
+        )
+
+    trades_df = pd.DataFrame(trade_rows)
+    monthly_df = pd.DataFrame(monthly_rows)
+
+    horizon_records: List[dict] = []
+    if not trades_df.empty:
+        for label in HORIZONS:
+            stats_dict = _compute_group_horizon_stats(
+                trades_df[f"fwd_{label}"], trades_df[f"alpha_{label}"]
+            )
+            horizon_records.append({"horizon": label, **stats_dict})
+    horizon_summary = pd.DataFrame(horizon_records)
+
+    if not monthly_df.empty:
+        monthly_df["strategy_equity"] = (1.0 + monthly_df["strategy_ret"]).cumprod()
+        monthly_df["benchmark_equity"] = (1.0 + monthly_df["benchmark_ret"]).cumprod()
+        strat_metrics = _compute_portfolio_metrics(monthly_df["strategy_ret"])
+        bench_metrics = _compute_portfolio_metrics(monthly_df["benchmark_ret"])
+    else:
+        strat_metrics = _compute_portfolio_metrics(pd.Series(dtype=float))
+        bench_metrics = _compute_portfolio_metrics(pd.Series(dtype=float))
+
+    return {
+        "trades_df": trades_df,
+        "horizon_summary": horizon_summary,
+        "monthly_df": monthly_df,
+        "strategy_metrics": strat_metrics,
+        "benchmark_metrics": bench_metrics,
+    }
+
+
+def run_enhanced_monthly_strategy(
+    index_close: pd.Series,
+    constituents_close: pd.DataFrame,
+    top_n_worst: int = 5,
+    weighting: str = "equal",
+    rebalance_mode: str = "1m",
+    only_index_up: bool = False,
+    cost_bps_per_rebal: float = 0.0,
+) -> dict:
+    """Monthly worst-performer strategy supporting Equal/Inverse-Vol weighting,
+    multiple lag/averaging modes, transaction costs, and Equal-Weight survivorship baseline.
+
+    rebalance_mode options:
+      - '1m': Immediate 0M Lag, 1-month hold (100% turnover/mo)
+      - '1m_lag': 1-Month Delayed entry (100% turnover/mo)
+      - '2m_lag': 2-Month Delayed entry (100% turnover/mo)
+      - '3m_staggered': All 3M Equal (1/3 each of 0M, 1M, 2M; ~33% turnover/mo)
+      - '0m_2m_blend': 50% 0M + 50% 2M (skip Month 2; 100% turnover/mo)
+      - '0m_2m_avg': Buy 1x@0M, hold Mo2, Avg +1x@2M, exit@3M (25% 0M + 25% 1M + 50% 2M; ~50% turnover/mo)
+    """
+    month_periods = index_close.index.to_period("M")
+    month_ends = (
+        pd.Series(index_close.index, index=index_close.index)
+        .groupby(month_periods)
+        .last()
+        .sort_values()
+    )
+    rebal_dates = list(month_ends.values)
+    vol20 = constituents_close.pct_change().rolling(20, min_periods=10).std()
+
+    stk_fwd: Dict[str, pd.DataFrame] = {}
+    idx_fwd: Dict[str, pd.Series] = {}
+    for label, h in HORIZONS.items():
+        stk_fwd[label] = constituents_close.shift(-h) / constituents_close - 1.0
+        idx_fwd[label] = index_close.shift(-h) / index_close - 1.0
+
+    def _compute_weights(picks: pd.Index, dt: pd.Timestamp) -> pd.Series:
+        if len(picks) == 0:
+            return pd.Series(dtype=float)
+        if weighting == "inv_vol":
+            v = vol20.loc[dt].reindex(picks).replace(0, np.nan).dropna()
+            if len(v) == len(picks):
+                w = 1.0 / v
+                return w / w.sum()
+        return pd.Series(1.0 / len(picks), index=picks)
+
+    n_rebal = len(rebal_dates)
+    # Precompute each month-end's (picks, weights, prev_stk_rets, prev_idx_ret)
+    cohort_info: Dict[int, dict] = {}
+    for i in range(1, n_rebal - 1):
+        prev_dt = pd.Timestamp(rebal_dates[i - 1])
+        entry_dt = pd.Timestamp(rebal_dates[i])
+        prev_idx_ret = float(index_close.loc[entry_dt] / index_close.loc[prev_dt] - 1.0)
+        prev_stk_rets = (
+            constituents_close.loc[entry_dt] / constituents_close.loc[prev_dt] - 1.0
+        ).dropna()
+
+        qualified = (prev_idx_ret >= 0.0) if only_index_up else True
+        if qualified:
+            candidates = prev_stk_rets[prev_stk_rets <= 0.0] if only_index_up else prev_stk_rets
+            picks = candidates.sort_values().head(top_n_worst).index
+            w = _compute_weights(picks, entry_dt)
+        else:
+            picks = pd.Index([])
+            w = pd.Series(dtype=float)
+
+        cohort_info[i] = {
+            "picks": picks,
+            "weights": w,
+            "prev_stk_rets": prev_stk_rets,
+            "prev_idx_ret": prev_idx_ret,
+            "entry_dt": entry_dt,
+        }
+
+    # Mode weights over (0M, 1M, 2M) cohorts and approximate monthly turnover factor
+    mode_specs = {
+        "1m": ([(0, 1.0)], 1.0, 1),
+        "1m_lag": ([(1, 1.0)], 1.0, 2),
+        "2m_lag": ([(2, 1.0)], 1.0, 3),
+        "3m_staggered": ([(0, 1 / 3), (1, 1 / 3), (2, 1 / 3)], 1 / 3, 3),
+        "0m_2m_blend": ([(0, 0.5), (2, 0.5)], 1.0, 3),
+        "0m_2m_avg": ([(0, 0.25), (1, 0.25), (2, 0.50)], 0.5, 3),
+    }
+    lag_weights, turnover_factor, start_i = mode_specs.get(rebalance_mode, ([(0, 1.0)], 1.0, 1))
+    monthly_cost = (cost_bps_per_rebal / 10000.0) * turnover_factor
+
+    monthly_rows: List[dict] = []
+    trade_rows: List[dict] = []
+
+    for i in range(start_i, n_rebal - 1):
+        entry_dt = pd.Timestamp(rebal_dates[i])
+        exit_dt = pd.Timestamp(rebal_dates[i + 1])
+
+        next_idx_ret = float(index_close.loc[exit_dt] / index_close.loc[entry_dt] - 1.0)
+        next_stk_rets = (
+            constituents_close.loc[exit_dt] / constituents_close.loc[entry_dt] - 1.0
+        ).dropna()
+        ew_ret = float(next_stk_rets.mean()) if not next_stk_rets.empty else 0.0
+
+        port_ret = 0.0
+        active_tickers: List[str] = []
+        any_active = False
+
+        for lag_m, cohort_w in lag_weights:
+            c = cohort_info[i - lag_m]
+            t_picks, t_w = c["picks"], c["weights"]
+            if len(t_picks) > 0:
+                valid_r = next_stk_rets.reindex(t_w.index).dropna()
+                if not valid_r.empty:
+                    norm_w = t_w.reindex(valid_r.index)
+                    norm_w = norm_w / norm_w.sum()
+                    port_ret += cohort_w * float((valid_r * norm_w).sum())
+                    any_active = True
+                    active_tickers.extend(
+                        f"{t.replace('.NS', '')}({lag_m}M)" if len(lag_weights) > 1 else t.replace(".NS", "")
+                        for t in valid_r.index
+                    )
+
+        if any_active and monthly_cost > 0:
+            port_ret -= monthly_cost
+
+        # Record primary cohort trades (lag 0 for blends/1m/3m, or the active lag for pure lagged modes)
+        primary_lag = lag_weights[0][0]
+        prim = cohort_info[i - primary_lag]
+        for ticker in prim["picks"]:
+            t_row = {
+                "entry_date": entry_dt,
+                "exit_date": exit_dt,
+                "ticker": ticker,
+                "weight": float(prim["weights"].loc[ticker]),
+                "prev_month_ret": float(prim["prev_stk_rets"].loc[ticker]),
+                "held_1m_ret": float(next_stk_rets.get(ticker, np.nan)),
+                "index_1m_ret": next_idx_ret,
+            }
+            for label in HORIZONS:
+                s_f = stk_fwd[label].loc[entry_dt, ticker]
+                i_f = idx_fwd[label].loc[entry_dt]
+                t_row[f"fwd_{label}"] = float(s_f) if pd.notna(s_f) else np.nan
+                t_row[f"alpha_{label}"] = (
+                    float(s_f - i_f) if (pd.notna(s_f) and pd.notna(i_f)) else np.nan
+                )
+            trade_rows.append(t_row)
+
+        monthly_rows.append(
+            {
+                "entry_date": entry_dt,
+                "exit_date": exit_dt,
+                "prev_month_index_ret": cohort_info[i]["prev_idx_ret"],
+                "n_stocks": len(active_tickers),
+                "tickers": ", ".join(active_tickers[:10])
+                + ("..." if len(active_tickers) > 10 else ""),
+                "strategy_ret": port_ret,
+                "ew_ret": ew_ret,
+                "benchmark_ret": next_idx_ret,
+                "excess_ret": port_ret - next_idx_ret,
+                "excess_vs_ew": port_ret - ew_ret,
+            }
+        )
+
+    monthly_df = pd.DataFrame(monthly_rows)
+    trades_df = pd.DataFrame(trade_rows)
+
+    if not monthly_df.empty:
+        monthly_df["strategy_equity"] = (1.0 + monthly_df["strategy_ret"]).cumprod()
+        monthly_df["ew_equity"] = (1.0 + monthly_df["ew_ret"]).cumprod()
+        monthly_df["benchmark_equity"] = (1.0 + monthly_df["benchmark_ret"]).cumprod()
+        monthly_df["strategy_dd"] = (
+            monthly_df["strategy_equity"] / monthly_df["strategy_equity"].cummax() - 1.0
+        )
+        monthly_df["benchmark_dd"] = (
+            monthly_df["benchmark_equity"] / monthly_df["benchmark_equity"].cummax() - 1.0
+        )
+        strat_metrics = _compute_portfolio_metrics(monthly_df["strategy_ret"])
+        ew_metrics = _compute_portfolio_metrics(monthly_df["ew_ret"])
+        bench_metrics = _compute_portfolio_metrics(monthly_df["benchmark_ret"])
+    else:
+        strat_metrics = _compute_portfolio_metrics(pd.Series(dtype=float))
+        ew_metrics = _compute_portfolio_metrics(pd.Series(dtype=float))
+        bench_metrics = _compute_portfolio_metrics(pd.Series(dtype=float))
+
+    horizon_records = []
+    if not trades_df.empty:
+        for label in HORIZONS:
+            s_dict = _compute_group_horizon_stats(trades_df[f"fwd_{label}"], trades_df[f"alpha_{label}"])
+            horizon_records.append({"horizon": label, **s_dict})
+    horizon_summary = pd.DataFrame(horizon_records)
+
+    # Current active 0M, 1M-delayed, 2M-delayed picks, combined active basket, and MTD watchlist
+    current_picks_df = pd.DataFrame()
+    delayed_1m_picks_df = pd.DataFrame()
+    delayed_2m_picks_df = pd.DataFrame()
+    active_strategy_basket_df = pd.DataFrame()
+    mtd_watchlist_df = pd.DataFrame()
+    if n_rebal >= 5:
+        prev_end = pd.Timestamp(rebal_dates[-3])
+        last_end = pd.Timestamp(rebal_dates[-2])
+        latest_dt = pd.Timestamp(rebal_dates[-1])
+
+        prev_m_rets = (constituents_close.loc[last_end] / constituents_close.loc[prev_end] - 1.0).dropna()
+        mtd_rets = (constituents_close.loc[latest_dt] / constituents_close.loc[last_end] - 1.0).dropna()
+
+        def _make_lag_df(lag_m: int) -> pd.DataFrame:
+            sig_start = pd.Timestamp(rebal_dates[-3 - lag_m])
+            sig_end = pd.Timestamp(rebal_dates[-2 - lag_m])
+            s_rets = (constituents_close.loc[sig_end] / constituents_close.loc[sig_start] - 1.0).dropna()
+            s_picks = s_rets.sort_values().head(top_n_worst).index
+            s_w = _compute_weights(s_picks, last_end)
+            return pd.DataFrame(
+                {
+                    "ticker": s_picks,
+                    "leg": f"{lag_m}M",
+                    "signal_month": sig_end.strftime("%Y-%m"),
+                    "entry_date": last_end.strftime("%Y-%m-%d"),
+                    "latest_date": latest_dt.strftime("%Y-%m-%d"),
+                    "signal_month_drop": s_rets.reindex(s_picks).values,
+                    "prior_month_ret": prev_m_rets.reindex(s_picks).values,
+                    "mtd_ret": mtd_rets.reindex(s_picks).values,
+                    "vol_20d": (vol20.loc[last_end].reindex(s_picks) * np.sqrt(252)).values,
+                    "weight": s_w.reindex(s_picks).values,
+                    "last_price": constituents_close.loc[latest_dt].reindex(s_picks).values,
+                }
+            )
+
+        current_picks_df = _make_lag_df(0)
+        delayed_1m_picks_df = _make_lag_df(1)
+        delayed_2m_picks_df = _make_lag_df(2)
+
+        # Build merged active portfolio basket for the selected rebalance_mode
+        leg_map = {0: current_picks_df, 1: delayed_1m_picks_df, 2: delayed_2m_picks_df}
+        merged_rows = []
+        for lag_m, cohort_w in lag_weights:
+            df_l = leg_map[lag_m].copy()
+            df_l["portfolio_weight"] = df_l["weight"] * cohort_w
+            merged_rows.append(df_l)
+        if merged_rows:
+            comb = pd.concat(merged_rows, ignore_index=True)
+            active_strategy_basket_df = (
+                comb.groupby("ticker", as_index=False)
+                .agg(
+                    legs=("leg", lambda s: " + ".join(dict.fromkeys(s))),
+                    portfolio_weight=("portfolio_weight", "sum"),
+                    last_price=("last_price", "first"),
+                    prior_month_ret=("prior_month_ret", "first"),
+                    mtd_ret=("mtd_ret", "first"),
+                    entry_date=("entry_date", "first"),
+                    latest_date=("latest_date", "first"),
+                )
+                .sort_values("portfolio_weight", ascending=False)
+            )
+
+        # MTD worst performers (live watchlist for upcoming month-end rebalance)
+        mtd_picks = mtd_rets.sort_values().head(top_n_worst).index
+        mtd_w = _compute_weights(mtd_picks, latest_dt)
+        mtd_watchlist_df = pd.DataFrame(
+            {
+                "ticker": mtd_picks,
+                "as_of": latest_dt.strftime("%Y-%m-%d"),
+                "mtd_ret": mtd_rets.reindex(mtd_picks).values,
+                "prior_month_ret": prev_m_rets.reindex(mtd_picks).values,
+                "vol_20d": (vol20.loc[latest_dt].reindex(mtd_picks) * np.sqrt(252)).values,
+                "suggested_weight": mtd_w.reindex(mtd_picks).values,
+                "last_price": constituents_close.loc[latest_dt].reindex(mtd_picks).values,
+            }
+        )
+
+    return {
+        "monthly_df": monthly_df,
+        "trades_df": trades_df,
+        "horizon_summary": horizon_summary,
+        "strategy_metrics": strat_metrics,
+        "ew_metrics": ew_metrics,
+        "benchmark_metrics": bench_metrics,
+        "current_picks_df": current_picks_df,
+        "delayed_1m_picks_df": delayed_1m_picks_df,
+        "delayed_2m_picks_df": delayed_2m_picks_df,
+        "active_strategy_basket_df": active_strategy_basket_df,
+        "mtd_watchlist_df": mtd_watchlist_df,
+    }
+
+
+def get_historical_month_basket(
+    index_close: pd.Series,
+    constituents_close: pd.DataFrame,
+    entry_month: str,
+    top_n_worst: int = 5,
+    weighting: str = "equal",
+    rebalance_mode: str = "0m_2m_blend",
+    only_index_up: bool = False,
+) -> Tuple[dict, pd.DataFrame]:
+    """Reconstruct the exact portfolio basket that would have been held for a given historical month.
+
+    `entry_month` is in 'YYYY-MM' format (e.g. '2025-06' means entered at the end of 2025-06
+    and held through 2025-07).
+    """
+    month_periods = index_close.index.to_period("M")
+    month_ends = (
+        pd.Series(index_close.index, index=index_close.index)
+        .groupby(month_periods)
+        .last()
+        .sort_values()
+    )
+    rebal = list(month_ends.values)
+    month_strs = [pd.Timestamp(d).strftime("%Y-%m") for d in rebal]
+
+    if entry_month not in month_strs:
+        return {}, pd.DataFrame()
+
+    i = month_strs.index(entry_month)
+    if i < 3 or i >= len(rebal) - 1:
+        return {}, pd.DataFrame()
+
+    vol20 = constituents_close.pct_change().rolling(20, min_periods=10).std()
+    entry_dt = pd.Timestamp(rebal[i])
+    exit_dt = pd.Timestamp(rebal[i + 1])
+
+    next_stk_rets = (constituents_close.loc[exit_dt] / constituents_close.loc[entry_dt] - 1.0).dropna()
+    idx_ret = float(index_close.loc[exit_dt] / index_close.loc[entry_dt] - 1.0)
+    ew_ret = float(next_stk_rets.mean()) if not next_stk_rets.empty else 0.0
+
+    mode_specs = {
+        "1m": [(0, 1.0)],
+        "1m_lag": [(1, 1.0)],
+        "2m_lag": [(2, 1.0)],
+        "3m_staggered": [(0, 1 / 3), (1, 1 / 3), (2, 1 / 3)],
+        "0m_2m_blend": [(0, 0.5), (2, 0.5)],
+        "0m_2m_avg": [(0, 0.25), (1, 0.25), (2, 0.50)],
+    }
+    lag_weights = mode_specs.get(rebalance_mode, [(0, 1.0)])
+
+    rows: List[dict] = []
+    for lag_m, cohort_w in lag_weights:
+        sig_start = pd.Timestamp(rebal[i - 1 - lag_m])
+        sig_end = pd.Timestamp(rebal[i - lag_m])
+        sig_idx_ret = float(index_close.loc[sig_end] / index_close.loc[sig_start] - 1.0)
+        if only_index_up and sig_idx_ret < 0.0:
+            continue
+
+        sig_stk_rets = (constituents_close.loc[sig_end] / constituents_close.loc[sig_start] - 1.0).dropna()
+        candidates = sig_stk_rets[sig_stk_rets <= 0.0] if only_index_up else sig_stk_rets
+        picks = candidates.sort_values().head(top_n_worst).index
+        if len(picks) == 0:
+            continue
+
+        if weighting == "inv_vol":
+            v = vol20.loc[sig_end].reindex(picks).replace(0, np.nan).dropna()
+            w = (1.0 / v) / (1.0 / v).sum() if len(v) == len(picks) else pd.Series(1.0 / len(picks), index=picks)
+        else:
+            w = pd.Series(1.0 / len(picks), index=picks)
+
+        for ticker in picks:
+            p_entry = float(constituents_close.loc[entry_dt, ticker])
+            p_exit = float(constituents_close.loc[exit_dt, ticker]) if pd.notna(constituents_close.loc[exit_dt, ticker]) else np.nan
+            held_r = float(next_stk_rets.get(ticker, np.nan))
+            pw = float(w.loc[ticker]) * cohort_w
+            rows.append(
+                {
+                    "ticker": ticker,
+                    "leg": f"{lag_m}M",
+                    "signal_month": sig_end.strftime("%Y-%m"),
+                    "signal_drop": float(sig_stk_rets.loc[ticker]),
+                    "entry_price": p_entry,
+                    "exit_price": p_exit,
+                    "portfolio_weight": pw,
+                    "held_ret": held_r,
+                    "contribution": pw * held_r if pd.notna(held_r) else 0.0,
+                }
+            )
+
+    basket_df = pd.DataFrame(rows)
+    port_ret = float(basket_df["contribution"].sum()) if not basket_df.empty else 0.0
+    meta = {
+        "entry_date": entry_dt.strftime("%Y-%m-%d"),
+        "exit_date": exit_dt.strftime("%Y-%m-%d"),
+        "portfolio_ret": port_ret,
+        "ew_ret": ew_ret,
+        "index_ret": idx_ret,
+        "excess_vs_index": port_ret - idx_ret,
+        "excess_vs_ew": port_ret - ew_ret,
+        "n_positions": len(basket_df),
+    }
+    return meta, basket_df
