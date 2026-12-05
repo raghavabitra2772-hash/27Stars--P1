@@ -293,6 +293,24 @@ def _extract_close_prices(raw: pd.DataFrame, tickers: List[str]) -> pd.DataFrame
     return out
 
 
+def _load_parquet_snapshot(
+    index_key: str, period: str
+) -> Tuple[pd.Series, pd.DataFrame, pd.DataFrame, List[str]] | None:
+    """Load bundled version-independent Parquet snapshot if present."""
+    snap_dir = DATA_DIR / "snapshots"
+    p_idx = snap_dir / f"{index_key}_{period}_index.parquet"
+    p_cls = snap_dir / f"{index_key}_{period}_close.parquet"
+    p_vol = snap_dir / f"{index_key}_{period}_vol.parquet"
+    if p_idx.exists() and p_cls.exists() and p_vol.exists():
+        idx_s = pd.read_parquet(p_idx)["index"].astype("float64")
+        cls_df = pd.read_parquet(p_cls).astype("float64")
+        vol_df = pd.read_parquet(p_vol).astype("float64")
+        cfg = INDICES[index_key]
+        dropped = [c for c in cfg.constituents if c not in cls_df.columns]
+        return idx_s, cls_df, vol_df, dropped
+    return None
+
+
 def fetch_index_and_constituents_with_volume(
     index_key: str,
     period: str = "5y",
@@ -301,8 +319,8 @@ def fetch_index_and_constituents_with_volume(
 ) -> Tuple[pd.Series, pd.DataFrame, pd.DataFrame, List[str]]:
     """Fetch daily Close AND Volume for the index and its constituents in memory-safe batches.
 
-    Returns:
-        (index_close, constituents_close, constituents_volume, dropped_tickers)
+    Uses local .pkl cache or bundled Parquet snapshots for instant, rate-limit-free cloud boot,
+    and falls back to snapshots if Yahoo Finance rate-limits a live refresh.
     """
     if index_key not in INDICES:
         raise ValueError(f"Unknown index_key '{index_key}'. Choose from {list(INDICES.keys())}")
@@ -317,36 +335,49 @@ def fetch_index_and_constituents_with_volume(
             cached = pd.read_pickle(cache_path)
             return cached["index"], cached["constituents"], cached["volume"], cached["dropped"]
 
+    # Instant cloud boot from bundled Parquet snapshot when not forcing a live refresh
+    if use_cache:
+        snap = _load_parquet_snapshot(index_key, period)
+        if snap is not None:
+            return snap
+
     all_tickers = [cfg.index_ticker] + list(cfg.constituents)
     chunk_size = 100
     close_frames: List[pd.DataFrame] = []
     vol_frames: List[pd.DataFrame] = []
 
-    for start in range(0, len(all_tickers), chunk_size):
-        batch = all_tickers[start : start + chunk_size]
-        raw = yf.download(
-            tickers=batch,
-            period=period,
-            interval="1d",
-            auto_adjust=True,
-            progress=False,
-            threads=True,
-        )
-        if not raw.empty:
-            c_part = _extract_field_prices(raw, batch, "Close")
-            v_part = _extract_field_prices(raw, batch, "Volume")
-            if not c_part.empty:
-                close_frames.append(c_part)
-            if not v_part.empty:
-                vol_frames.append(v_part)
+    try:
+        for start in range(0, len(all_tickers), chunk_size):
+            batch = all_tickers[start : start + chunk_size]
+            raw = yf.download(
+                tickers=batch,
+                period=period,
+                interval="1d",
+                auto_adjust=True,
+                progress=False,
+                threads=True,
+            )
+            if not raw.empty:
+                c_part = _extract_field_prices(raw, batch, "Close")
+                v_part = _extract_field_prices(raw, batch, "Volume")
+                if not c_part.empty:
+                    close_frames.append(c_part)
+                if not v_part.empty:
+                    vol_frames.append(v_part)
 
-    if not close_frames:
-        raise RuntimeError(f"Failed to download data for {cfg.name}")
+        if not close_frames:
+            raise RuntimeError(f"Empty download for {cfg.name}")
 
-    closes = pd.concat(close_frames, axis=1)
-    closes = closes.loc[:, ~closes.columns.duplicated()]
-    if cfg.index_ticker not in closes.columns:
-        raise RuntimeError(f"Failed to download index ticker {cfg.index_ticker}")
+        closes = pd.concat(close_frames, axis=1)
+        closes = closes.loc[:, ~closes.columns.duplicated()]
+        if cfg.index_ticker not in closes.columns:
+            raise RuntimeError(f"Missing index ticker {cfg.index_ticker}")
+    except Exception:
+        # Graceful fallback to bundled snapshot if Yahoo Finance rate-limits cloud IPs
+        snap = _load_parquet_snapshot(index_key, period) or _load_parquet_snapshot(index_key, "5y")
+        if snap is not None:
+            return snap
+        raise
 
     index_series = closes[cfg.index_ticker].dropna()
     const_df = closes.drop(columns=[cfg.index_ticker], errors="ignore").reindex(index_series.index)
