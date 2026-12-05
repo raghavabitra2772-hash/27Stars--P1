@@ -243,7 +243,7 @@ with st.sidebar:
     st.markdown('<div class="report-kicker">Parameters</div>', unsafe_allow_html=True)
     st.markdown("### Strategy Configuration")
 
-    period = st.selectbox("Evaluation Horizon", options=["5y", "10y", "15y"], index=2)
+    period = st.selectbox("Evaluation Horizon", options=["5y", "10y", "15y"], index=0)
     top_n = st.select_slider("Constituent Selection (Worst N)", options=[3, 5, 10], value=5)
     rebalance_label = st.selectbox("Execution & Lag Model", options=list(MODE_OPTIONS.keys()), index=0)
     shield_label = st.selectbox(

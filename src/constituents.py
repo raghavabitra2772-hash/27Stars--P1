@@ -306,15 +306,25 @@ def fetch_index_and_constituents(
             return cached["index"], cached["constituents"], cached["dropped"]
 
     all_tickers = [cfg.index_ticker] + list(cfg.constituents)
-    raw = yf.download(
-        tickers=all_tickers,
-        period=period,
-        interval="1d",
-        auto_adjust=True,
-        progress=False,
-        threads=True,
-    )
-    closes = _extract_close_prices(raw, all_tickers)
+    chunk_size = 100
+    frames: List[pd.DataFrame] = []
+    for start in range(0, len(all_tickers), chunk_size):
+        batch = all_tickers[start : start + chunk_size]
+        raw = yf.download(
+            tickers=batch,
+            period=period,
+            interval="1d",
+            auto_adjust=True,
+            progress=False,
+            threads=True,
+        )
+        if not raw.empty:
+            frames.append(_extract_close_prices(raw, batch))
+
+    if not frames:
+        raise RuntimeError(f"Failed to download data for {cfg.name}")
+    closes = pd.concat(frames, axis=1)
+    closes = closes.loc[:, ~closes.columns.duplicated()]
     if cfg.index_ticker not in closes.columns:
         raise RuntimeError(f"Failed to download index ticker {cfg.index_ticker}")
 
