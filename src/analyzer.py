@@ -701,6 +701,44 @@ def _evaluate_regime_at_month(
     }
 
 
+def _compute_rel_vol(constituents_volume: Optional[pd.DataFrame]) -> Optional[pd.DataFrame]:
+    """Compute Relative Volume: 21-day avg volume / 126-day avg volume."""
+    if constituents_volume is None or constituents_volume.empty:
+        return None
+    v = constituents_volume.replace(0, np.nan)
+    return v.rolling(21, min_periods=10).mean() / v.rolling(126, min_periods=40).mean()
+
+
+def _select_cohort_picks(
+    candidates: pd.Series,
+    rel_vol_at_dt: Optional[pd.Series],
+    top_n: int,
+    selection_mode: str,
+) -> pd.Index:
+    """Select Top N laggards using raw drop, Volume Capitulation, or Drop x RelVol."""
+    if candidates.empty:
+        return pd.Index([])
+    if selection_mode == "raw" or rel_vol_at_dt is None:
+        return candidates.sort_values().head(top_n).index
+
+    rv = rel_vol_at_dt.reindex(candidates.index).dropna()
+    common = candidates.index.intersection(rv.index)
+    if len(common) < top_n:
+        return candidates.sort_values().head(top_n).index
+
+    c_sub = candidates.loc[common]
+    rv_sub = rv.loc[common]
+
+    if selection_mode == "vol_capitulation":
+        pool_n = min(len(c_sub), max(top_n * 2, top_n + 3))
+        pool = c_sub.sort_values().head(pool_n).index
+        return rv_sub.loc[pool].sort_values(ascending=False).head(top_n).index
+    if selection_mode == "drop_x_relvol":
+        score = np.where(c_sub < 0.0, c_sub * rv_sub, c_sub / rv_sub.clip(lower=0.5))
+        return pd.Series(score, index=c_sub.index).sort_values().head(top_n).index
+    return c_sub.sort_values().head(top_n).index
+
+
 def run_enhanced_monthly_strategy(
     index_close: pd.Series,
     constituents_close: pd.DataFrame,
@@ -710,6 +748,8 @@ def run_enhanced_monthly_strategy(
     only_index_up: bool = False,
     cost_bps_per_rebal: float = 0.0,
     dma_shield: str = "none",
+    constituents_volume: Optional[pd.DataFrame] = None,
+    selection_mode: str = "raw",
 ) -> dict:
     """Monthly worst-performer strategy supporting Equal/Inverse-Vol weighting,
     static or dynamic lag/averaging modes, DMA risk shields, transaction costs,
@@ -739,6 +779,7 @@ def run_enhanced_monthly_strategy(
     )
     rebal_dates = list(month_ends.values)
     vol20 = constituents_close.pct_change().rolling(20, min_periods=10).std()
+    rel_vol_df = _compute_rel_vol(constituents_volume)
     sma50 = index_close.rolling(50, min_periods=30).mean()
     sma200 = index_close.rolling(200, min_periods=100).mean()
 
@@ -756,6 +797,10 @@ def run_enhanced_monthly_strategy(
             if len(v) == len(picks):
                 w = 1.0 / v
                 return w / w.sum()
+        elif weighting == "rel_vol" and rel_vol_df is not None and dt in rel_vol_df.index:
+            rv = rel_vol_df.loc[dt].reindex(picks).replace(0, np.nan).dropna()
+            if len(rv) == len(picks) and rv.sum() > 0:
+                return rv / rv.sum()
         return pd.Series(1.0 / len(picks), index=picks)
 
     n_rebal = len(rebal_dates)
@@ -771,7 +816,12 @@ def run_enhanced_monthly_strategy(
         qualified = (prev_idx_ret >= 0.0) if only_index_up else True
         if qualified:
             candidates = prev_stk_rets[prev_stk_rets <= 0.0] if only_index_up else prev_stk_rets
-            picks = candidates.sort_values().head(top_n_worst).index
+            rv_at_dt = (
+                rel_vol_df.loc[entry_dt]
+                if (rel_vol_df is not None and entry_dt in rel_vol_df.index)
+                else None
+            )
+            picks = _select_cohort_picks(candidates, rv_at_dt, top_n_worst, selection_mode)
             w = _compute_weights(picks, entry_dt)
         else:
             picks = pd.Index([])
@@ -950,8 +1000,18 @@ def run_enhanced_monthly_strategy(
             sig_start = pd.Timestamp(rebal_dates[-3 - lag_m])
             sig_end = pd.Timestamp(rebal_dates[-2 - lag_m])
             s_rets = (constituents_close.loc[sig_end] / constituents_close.loc[sig_start] - 1.0).dropna()
-            s_picks = s_rets.sort_values().head(top_n_worst).index
+            rv_sig = (
+                rel_vol_df.loc[sig_end]
+                if (rel_vol_df is not None and sig_end in rel_vol_df.index)
+                else None
+            )
+            s_picks = _select_cohort_picks(s_rets, rv_sig, top_n_worst, selection_mode)
             s_w = _compute_weights(s_picks, last_end)
+            rv_vals = (
+                rv_sig.reindex(s_picks).values
+                if rv_sig is not None
+                else np.full(len(s_picks), np.nan)
+            )
             return pd.DataFrame(
                 {
                     "ticker": s_picks,
@@ -962,6 +1022,7 @@ def run_enhanced_monthly_strategy(
                     "signal_month_drop": s_rets.reindex(s_picks).values,
                     "prior_month_ret": prev_m_rets.reindex(s_picks).values,
                     "mtd_ret": mtd_rets.reindex(s_picks).values,
+                    "rel_vol": rv_vals,
                     "vol_20d": (vol20.loc[last_end].reindex(s_picks) * np.sqrt(252)).values,
                     "weight": s_w.reindex(s_picks).values,
                     "last_price": constituents_close.loc[latest_dt].reindex(s_picks).values,
@@ -996,6 +1057,7 @@ def run_enhanced_monthly_strategy(
                     legs=("leg", lambda s: " + ".join(dict.fromkeys(s))),
                     portfolio_weight=("portfolio_weight", "sum"),
                     last_price=("last_price", "first"),
+                    rel_vol=("rel_vol", "first"),
                     prior_month_ret=("prior_month_ret", "first"),
                     mtd_ret=("mtd_ret", "first"),
                     entry_date=("entry_date", "first"),
@@ -1004,14 +1066,25 @@ def run_enhanced_monthly_strategy(
                 .sort_values("portfolio_weight", ascending=False)
             )
 
-        mtd_picks = mtd_rets.sort_values().head(top_n_worst).index
+        rv_latest = (
+            rel_vol_df.loc[latest_dt]
+            if (rel_vol_df is not None and latest_dt in rel_vol_df.index)
+            else None
+        )
+        mtd_picks = _select_cohort_picks(mtd_rets, rv_latest, top_n_worst, selection_mode)
         mtd_w = _compute_weights(mtd_picks, latest_dt)
+        mtd_rv_vals = (
+            rv_latest.reindex(mtd_picks).values
+            if rv_latest is not None
+            else np.full(len(mtd_picks), np.nan)
+        )
         mtd_watchlist_df = pd.DataFrame(
             {
                 "ticker": mtd_picks,
                 "as_of": latest_dt.strftime("%Y-%m-%d"),
                 "mtd_ret": mtd_rets.reindex(mtd_picks).values,
                 "prior_month_ret": prev_m_rets.reindex(mtd_picks).values,
+                "rel_vol": mtd_rv_vals,
                 "vol_20d": (vol20.loc[latest_dt].reindex(mtd_picks) * np.sqrt(252)).values,
                 "suggested_weight": mtd_w.reindex(mtd_picks).values,
                 "last_price": constituents_close.loc[latest_dt].reindex(mtd_picks).values,
@@ -1043,6 +1116,8 @@ def get_historical_month_basket(
     rebalance_mode: str = "dynamic_router",
     only_index_up: bool = False,
     dma_shield: str = "50dma_half",
+    constituents_volume: Optional[pd.DataFrame] = None,
+    selection_mode: str = "raw",
 ) -> Tuple[dict, pd.DataFrame]:
     """Reconstruct the exact portfolio basket and regime advisory for any historical month."""
     month_periods = index_close.index.to_period("M")
@@ -1063,6 +1138,7 @@ def get_historical_month_basket(
         return {}, pd.DataFrame()
 
     vol20 = constituents_close.pct_change().rolling(20, min_periods=10).std()
+    rel_vol_df = _compute_rel_vol(constituents_volume)
     sma50 = index_close.rolling(50, min_periods=30).mean()
     sma200 = index_close.rolling(200, min_periods=100).mean()
 
@@ -1100,13 +1176,21 @@ def get_historical_month_basket(
 
             sig_stk_rets = (constituents_close.loc[sig_end] / constituents_close.loc[sig_start] - 1.0).dropna()
             candidates = sig_stk_rets[sig_stk_rets <= 0.0] if only_index_up else sig_stk_rets
-            picks = candidates.sort_values().head(top_n_worst).index
+            rv_sig = (
+                rel_vol_df.loc[sig_end]
+                if (rel_vol_df is not None and sig_end in rel_vol_df.index)
+                else None
+            )
+            picks = _select_cohort_picks(candidates, rv_sig, top_n_worst, selection_mode)
             if len(picks) == 0:
                 continue
 
             if weighting == "inv_vol":
                 v = vol20.loc[sig_end].reindex(picks).replace(0, np.nan).dropna()
                 w = (1.0 / v) / (1.0 / v).sum() if len(v) == len(picks) else pd.Series(1.0 / len(picks), index=picks)
+            elif weighting == "rel_vol" and rv_sig is not None:
+                rv_p = rv_sig.reindex(picks).replace(0, np.nan).dropna()
+                w = (rv_p / rv_p.sum()) if (len(rv_p) == len(picks) and rv_p.sum() > 0) else pd.Series(1.0 / len(picks), index=picks)
             else:
                 w = pd.Series(1.0 / len(picks), index=picks)
 
@@ -1115,12 +1199,14 @@ def get_historical_month_basket(
                 p_exit = float(constituents_close.loc[exit_dt, ticker]) if pd.notna(constituents_close.loc[exit_dt, ticker]) else np.nan
                 held_r = float(next_stk_rets.get(ticker, np.nan))
                 pw = float(w.loc[ticker]) * cohort_w * scale
+                rv_val = float(rv_sig.get(ticker, np.nan)) if rv_sig is not None else np.nan
                 rows.append(
                     {
                         "ticker": ticker,
                         "leg": f"{lag_m}M",
                         "signal_month": sig_end.strftime("%Y-%m"),
                         "signal_drop": float(sig_stk_rets.loc[ticker]),
+                        "rel_vol": rv_val,
                         "entry_price": p_entry,
                         "exit_price": p_exit,
                         "portfolio_weight": pw,

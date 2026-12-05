@@ -9,7 +9,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from src.analyzer import get_historical_month_basket, run_enhanced_monthly_strategy
-from src.constituents import INDICES, fetch_index_and_constituents
+from src.constituents import INDICES, fetch_index_and_constituents_with_volume
 from src.repository import REPO_DIR, generate_all_repositories
 
 st.set_page_config(
@@ -236,6 +236,12 @@ SHIELD_OPTIONS = {
     "Strict 50-DMA Cash (100% / 0%)": "50dma_cash",
 }
 
+SELECTION_OPTIONS = {
+    "Volume Capitulation (Bottom 2N → Top N RelVol)": "vol_capitulation",
+    "Standard Bottom N (Raw 1M Drop)": "raw",
+    "Volume-Amplified Drop (Drop × RelVol)": "drop_x_relvol",
+}
+
 # ---------------------------------------------------------------------------
 # Sidebar Controls
 # ---------------------------------------------------------------------------
@@ -245,6 +251,12 @@ with st.sidebar:
 
     period = st.selectbox("Evaluation Horizon", options=["5y", "10y", "15y"], index=0)
     top_n = st.select_slider("Constituent Selection (Worst N)", options=[3, 5, 10], value=5)
+    selection_label = st.selectbox(
+        "Stock Selection Signal",
+        options=list(SELECTION_OPTIONS.keys()),
+        index=0,
+        help="RelVol = 21-day avg volume / 126-day avg volume. High RelVol filters for institutional capitulation.",
+    )
     rebalance_label = st.selectbox("Execution & Lag Model", options=list(MODE_OPTIONS.keys()), index=0)
     shield_label = st.selectbox(
         "DMA Risk Shield",
@@ -254,16 +266,16 @@ with st.sidebar:
     )
     weighting_label = st.radio(
         "Portfolio Weighting",
-        options=["Equal Weight", "Inverse Volatility (20-Day)"],
+        options=["Equal Weight", "Relative-Volume Weighted (RelVol)", "Inverse Volatility (20-Day)"],
         index=0,
     )
     cost_bps = st.slider(
         "Round-Trip Transaction Cost (bps)",
         min_value=0,
         max_value=60,
-        value=35,
+        value=10,
         step=5,
-        help="0 bps = Gross returns. 35 bps (0.35%) approximates delivery brokerage, STT, and slippage.",
+        help="0 bps = Gross returns. 10 bps (0.10%) ≈ low-cost discount brokerage / ETF-style execution.",
     )
     only_index_up = st.checkbox("Restrict Entry to Prior-Month Index Gains", value=False)
     use_log_scale = st.checkbox("Logarithmic Equity Scale", value=(period == "15y"))
@@ -284,19 +296,24 @@ with st.sidebar:
         unsafe_allow_html=True,
     )
 
-weighting_val = "inv_vol" if "Inverse" in weighting_label else "equal"
+weighting_val = (
+    "rel_vol"
+    if "Relative-Volume" in weighting_label
+    else ("inv_vol" if "Inverse" in weighting_label else "equal")
+)
+selection_val = SELECTION_OPTIONS[selection_label]
 rebalance_val = MODE_OPTIONS[rebalance_label]
 shield_val = SHIELD_OPTIONS[shield_label]
 
 
-@st.cache_data(ttl=3600, show_spinner="Loading market history...")
+@st.cache_data(ttl=3600, show_spinner="Loading market price & volume history...")
 def load_all_three(lookback: str, refresh_token: bool) -> dict:
     data = {}
     for key, _, _, _ in TARGET_INDICES:
-        idx, const, dropped = fetch_index_and_constituents(
+        idx, const, vol, dropped = fetch_index_and_constituents_with_volume(
             key, period=lookback, use_cache=not refresh_token
         )
-        data[key] = (idx, const, dropped)
+        data[key] = (idx, const, vol, dropped)
     return data
 
 
@@ -313,7 +330,7 @@ repo_master_df = load_15y_repository(rebuild_repo)
 
 results: dict = {}
 for key, _, _, _ in TARGET_INDICES:
-    idx, const, _ = market_data[key]
+    idx, const, vol, _ = market_data[key]
     results[key] = run_enhanced_monthly_strategy(
         idx,
         const,
@@ -323,6 +340,8 @@ for key, _, _, _ in TARGET_INDICES:
         only_index_up=only_index_up,
         cost_bps_per_rebal=float(cost_bps),
         dma_shield=shield_val,
+        constituents_volume=vol,
+        selection_mode=selection_val,
     )
 
 
@@ -597,7 +616,7 @@ with tab_live:
     )
     live_mode_code = MODE_OPTIONS[live_mode_label]
     live_shield_code = SHIELD_OPTIONS[live_shield_label]
-    l_idx, l_const, _ = market_data[live_key]
+    l_idx, l_const, l_vol, _ = market_data[live_key]
     live_res = run_enhanced_monthly_strategy(
         l_idx,
         l_const,
@@ -607,6 +626,8 @@ with tab_live:
         only_index_up=only_index_up,
         cost_bps_per_rebal=float(cost_bps),
         dma_shield=live_shield_code,
+        constituents_volume=l_vol,
+        selection_mode=selection_val,
     )
 
     # Render Live Regime & Shield Recommendation Card
@@ -621,13 +642,14 @@ with tab_live:
         cash_wt = max(0.0, 1.0 - eq_wt_sum)
         port_mtd = float((comb_df["portfolio_weight"] * comb_df["mtd_ret"]).sum() * 100)
         st.markdown(
-            f"**Combined Live Portfolio ({live_mode_label})** · Entered `{entry_d}` · As of `{latest_d}` · "
+            f"**Combined Live Portfolio ({live_mode_label} · {selection_label})** · Entered `{entry_d}` · As of `{latest_d}` · "
             f"Equity `{eq_wt_sum*100:.0f}%` / Cash `{cash_wt*100:.0f}%` · Weighted MTD: **`{port_mtd:+.2f}%`**"
         )
         disp_comb = pd.DataFrame(
             {
                 "Ticker": comb_df["ticker"],
                 "Active Leg(s)": comb_df["legs"],
+                "RelVol": comb_df["rel_vol"].round(2),
                 "Target Weight": (comb_df["portfolio_weight"] * 100).round(2),
                 "Last Price": comb_df["last_price"].round(2),
                 "Prior Mo Ret": (comb_df["prior_month_ret"] * 100).round(2),
@@ -637,11 +659,13 @@ with tab_live:
         st.dataframe(
             disp_comb.style.map(_style_pct, subset=["Prior Mo Ret", "MTD Return"]).format(
                 {
+                    "RelVol": "{:.2f}×",
                     "Target Weight": "{:.2f}%",
                     "Last Price": "{:,.2f}",
                     "Prior Mo Ret": "{:+.2f}%",
                     "MTD Return": "{:+.2f}%",
-                }
+                },
+                na_rep="—",
             ),
             width="stretch",
             hide_index=True,
@@ -674,6 +698,7 @@ with tab_live:
                 {
                     "Ticker": df_leg["ticker"],
                     "Price": df_leg["last_price"].round(2),
+                    "RelVol": df_leg["rel_vol"].round(2),
                     "Signal Drop": (df_leg["signal_month_drop"] * 100).round(2),
                     "MTD Ret": (df_leg["mtd_ret"] * 100).round(2),
                     "Leg Wt": (df_leg["weight"] * 100).round(1),
@@ -681,7 +706,8 @@ with tab_live:
             )
             st.dataframe(
                 disp.style.map(_style_pct, subset=["Signal Drop", "MTD Ret"]).format(
-                    {"Price": "{:,.2f}", "Signal Drop": "{:+.2f}%", "MTD Ret": "{:+.2f}%", "Leg Wt": "{:.1f}%"}
+                    {"Price": "{:,.2f}", "RelVol": "{:.2f}×", "Signal Drop": "{:+.2f}%", "MTD Ret": "{:+.2f}%", "Leg Wt": "{:.1f}%"},
+                    na_rep="—",
                 ),
                 width="stretch",
                 hide_index=True,
@@ -746,7 +772,7 @@ with tab_live:
     hist_mode_code = MODE_OPTIONS[hist_mode_label]
     hist_shield_code = SHIELD_OPTIONS[hist_shield_label]
 
-    h_idx, h_const, _ = market_data[hist_key]
+    h_idx, h_const, h_vol, _ = market_data[hist_key]
     m_ends_hist = (
         pd.Series(h_idx.index, index=h_idx.index)
         .groupby(h_idx.index.to_period("M"))
@@ -770,6 +796,8 @@ with tab_live:
         rebalance_mode=hist_mode_code,
         only_index_up=only_index_up,
         dma_shield=hist_shield_code,
+        constituents_volume=h_vol,
+        selection_mode=selection_val,
     )
 
     if h_meta:
@@ -798,6 +826,7 @@ with tab_live:
                         "Ticker": h_basket_df["ticker"],
                         "Leg": h_basket_df["leg"],
                         "Signal Mo": h_basket_df["signal_month"],
+                        "RelVol": h_basket_df["rel_vol"].round(2),
                         "Signal Drop": (h_basket_df["signal_drop"] * 100).round(2),
                         "Entry Price": h_basket_df["entry_price"].round(2),
                         "Exit Price": h_basket_df["exit_price"].round(2),
@@ -809,6 +838,7 @@ with tab_live:
                 st.dataframe(
                     disp_hb.style.map(_style_pct, subset=["Signal Drop", "Realized Ret", "Contribution"]).format(
                         {
+                            "RelVol": "{:.2f}×",
                             "Signal Drop": "{:+.2f}%",
                             "Entry Price": "{:,.2f}",
                             "Exit Price": "{:,.2f}",
@@ -856,6 +886,8 @@ with tab_live:
         only_index_up=only_index_up,
         cost_bps_per_rebal=float(cost_bps),
         dma_shield=hist_shield_code,
+        constituents_volume=h_vol,
+        selection_mode=selection_val,
     )
     hm_df = hist_full_res["monthly_df"]
     if not hm_df.empty:
@@ -1052,7 +1084,7 @@ with tab_cal:
         f'<div class="section-header">Lag &amp; Execution Model Attribution — {INDICES[lab_key].name} ({period.upper()}, Bottom {top_n}, {cost_tag})</div>',
         unsafe_allow_html=True,
     )
-    lab_idx, lab_const, _ = market_data[lab_key]
+    lab_idx, lab_const, lab_vol, _ = market_data[lab_key]
     lab_rows = []
     for label_m, code_m in MODE_OPTIONS.items():
         r_m = run_enhanced_monthly_strategy(
@@ -1064,6 +1096,8 @@ with tab_cal:
             only_index_up=only_index_up,
             cost_bps_per_rebal=float(cost_bps),
             dma_shield=shield_val,
+            constituents_volume=lab_vol,
+            selection_mode=selection_val,
         )
         sm = r_m["strategy_metrics"]
         ew = r_m["ew_metrics"]
