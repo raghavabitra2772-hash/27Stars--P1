@@ -730,7 +730,7 @@ def _select_cohort_picks(
     rv_sub = rv.loc[common]
 
     if selection_mode == "vol_capitulation":
-        pool_n = min(len(c_sub), max(top_n * 2, top_n + 3))
+        pool_n = min(len(c_sub), max(10, top_n))
         pool = c_sub.sort_values().head(pool_n).index
         return rv_sub.loc[pool].sort_values(ascending=False).head(top_n).index
     if selection_mode == "drop_x_relvol":
