@@ -946,7 +946,7 @@ with tab_repo:
 
     REPO_SEL_MODES = [
         "Standard Bottom N (Raw 1M Drop)",
-        "Volume Capitulation (Highest RelVol in Bottom 10)",
+        "Volume Capitulation (Bottom 2N → Top N RelVol)",
     ]
     default_repo_sel_idx = 0 if selection_val == "raw" else 1
     repo_sel_mode = st.radio(
@@ -973,23 +973,31 @@ with tab_repo:
 
     min_yr, max_yr = int(sub_repo["year"].min()), int(sub_repo["year"].max())
     yr_range = f2.slider("Year Range", min_value=min_yr, max_value=max_yr, value=(min_yr, max_yr))
-    cutoff_label = "Top N by RelVol (in Bottom 10)" if use_cap_repo else "Rank Cutoff"
+    cutoff_label = "Top N by RelVol (in Bottom 2N)" if use_cap_repo else "Rank Cutoff"
     max_rank = f3.selectbox(
         cutoff_label,
         options=[3, 5, 10],
         index=1,
-        format_func=lambda r: (f"Top {r} RelVol" if use_cap_repo else f"Bottom {r}"),
+        format_func=lambda r: (f"Top {r} of Bot {min(10, r * 2)}" if use_cap_repo else f"Bottom {r}"),
     )
     all_months = ["All Months"] + sorted(sub_repo["signal_month"].unique().tolist(), reverse=True)
     chosen_month = f4.selectbox("Signal Month", options=all_months)
     ticker_query = f5.text_input("Filter by Ticker", placeholder="e.g. TCS, INFY, NVDA").strip().upper()
 
-    rank_col = "cap_rank" if use_cap_repo else "rank"
-    filtered = sub_repo[
-        (sub_repo["year"] >= yr_range[0])
-        & (sub_repo["year"] <= yr_range[1])
-        & (sub_repo[rank_col] <= max_rank)
+    sub_yr = sub_repo[
+        (sub_repo["year"] >= yr_range[0]) & (sub_repo["year"] <= yr_range[1])
     ].copy()
+    if use_cap_repo:
+        pool_limit = min(10, max_rank * 2)
+        pool_df = sub_yr[sub_yr["rank"] <= pool_limit].copy()
+        pool_df["_rv_sort"] = pool_df["rel_vol"].fillna(-1.0)
+        pool_df = pool_df.sort_values(
+            ["signal_month", "_rv_sort", "rank"], ascending=[True, False, True]
+        )
+        pool_df["cap_rank"] = pool_df.groupby("signal_month").cumcount() + 1
+        filtered = pool_df[pool_df["cap_rank"] <= max_rank].drop(columns=["_rv_sort"]).copy()
+    else:
+        filtered = sub_yr[sub_yr["rank"] <= max_rank].copy()
     if chosen_month != "All Months":
         filtered = filtered[filtered["signal_month"] == chosen_month]
     if ticker_query:
@@ -1226,7 +1234,7 @@ with tab_freq:
         "Selection Mode",
         options=[
             "Standard Bottom N (Raw 1M Drop)",
-            "Volume Capitulation (Highest RelVol in Bottom 10)",
+            "Volume Capitulation (Bottom 2N → Top N RelVol)",
         ],
         index=(0 if selection_val == "raw" else 1),
         key="freq_sel_mode",
@@ -1236,7 +1244,7 @@ with tab_freq:
         "Top N by RelVol" if use_cap_freq else "Rank Cutoff",
         options=[3, 5, 10],
         index=1,
-        format_func=lambda r: (f"Top {r} RelVol" if use_cap_freq else f"Bottom {r}"),
+        format_func=lambda r: (f"Top {r} of Bot {min(10, r * 2)}" if use_cap_freq else f"Bottom {r}"),
         key="freq_rk",
     )
 
@@ -1245,8 +1253,14 @@ with tab_freq:
         f_base["cap_rank"] = f_base["rank"]
     if "rel_vol" not in f_base.columns:
         f_base["rel_vol"] = np.nan
-    freq_rank_col = "cap_rank" if use_cap_freq else "rank"
-    fsub = f_base[f_base[freq_rank_col] <= freq_rank].copy()
+    if use_cap_freq:
+        f_pool = f_base[f_base["rank"] <= min(10, freq_rank * 2)].copy()
+        f_pool["_rv_sort"] = f_pool["rel_vol"].fillna(-1.0)
+        f_pool = f_pool.sort_values(["signal_month", "_rv_sort", "rank"], ascending=[True, False, True])
+        f_pool["cap_rank"] = f_pool.groupby("signal_month").cumcount() + 1
+        fsub = f_pool[f_pool["cap_rank"] <= freq_rank].drop(columns=["_rv_sort"]).copy()
+    else:
+        fsub = f_base[f_base["rank"] <= freq_rank].copy()
 
     agg = (
         fsub.groupby("ticker")
