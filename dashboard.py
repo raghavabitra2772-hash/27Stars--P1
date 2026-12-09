@@ -9,7 +9,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from src.analyzer import get_historical_month_basket, run_enhanced_monthly_strategy
-from src.constituents import INDICES, fetch_index_and_constituents_with_volume
+from src.constituents import INDICES, fetch_index_and_constituents_with_volume, fetch_nifty_sectors
 from src.repository import REPO_DIR, generate_all_repositories
 
 st.set_page_config(
@@ -266,8 +266,15 @@ with st.sidebar:
     )
     weighting_label = st.radio(
         "Portfolio Weighting",
-        options=["Equal Weight", "Relative-Volume Weighted (RelVol)", "Inverse Volatility (20-Day)"],
+        options=[
+            "Equal Weight",
+            "Relative-Volume Weighted (RelVol)",
+            "Sector SMT (42D) + RelVol Combined",
+            "Sector SMT (42D) Tilted",
+            "Inverse Volatility (20-Day)",
+        ],
         index=0,
+        help="Sector SMT (42D) tilts weights: 1.50x Bullish SMT (Stock HL), 1.25x Sector Washout (Double LL), 1.00x Neutral, 0.50x Isolated LL (NIFTY 50).",
     )
     cost_bps = st.slider(
         "Round-Trip Transaction Cost (bps)",
@@ -297,9 +304,17 @@ with st.sidebar:
     )
 
 weighting_val = (
-    "rel_vol"
-    if "Relative-Volume" in weighting_label
-    else ("inv_vol" if "Inverse" in weighting_label else "equal")
+    "smt_relvol"
+    if "Combined" in weighting_label
+    else (
+        "smt"
+        if "Sector SMT" in weighting_label
+        else (
+            "rel_vol"
+            if "Relative-Volume" in weighting_label
+            else ("inv_vol" if "Inverse" in weighting_label else "equal")
+        )
+    )
 )
 selection_val = SELECTION_OPTIONS[selection_label]
 rebalance_val = MODE_OPTIONS[rebalance_label]
@@ -317,6 +332,11 @@ def load_all_three(lookback: str, refresh_token: bool) -> dict:
     return data
 
 
+@st.cache_data(ttl=3600, show_spinner="Loading NIFTY sectoral indices...")
+def load_nifty_sectors(lookback: str, refresh_token: bool) -> pd.DataFrame:
+    return fetch_nifty_sectors(period=lookback, use_cache=not refresh_token)
+
+
 @st.cache_data(ttl=3600, show_spinner="Loading 15-year constituent repository...")
 def load_15y_repository(force_rebuild: bool) -> pd.DataFrame:
     master_path = REPO_DIR / "all_indices_15y_worst_performers.csv"
@@ -326,6 +346,7 @@ def load_15y_repository(force_rebuild: bool) -> pd.DataFrame:
 
 
 market_data = load_all_three(period, force_refresh)
+nifty_sectors = load_nifty_sectors(period, force_refresh)
 repo_master_df = load_15y_repository(rebuild_repo)
 
 results: dict = {}
@@ -342,6 +363,7 @@ for key, _, _, _ in TARGET_INDICES:
         dma_shield=shield_val,
         constituents_volume=vol,
         selection_mode=selection_val,
+        sector_closes=(nifty_sectors if key == "NIFTY_50" else None),
     )
 
 
@@ -353,6 +375,50 @@ def _style_pct(val: float) -> str:
     if val < 0:
         return "color: #B91C1C; font-weight: 600;"
     return "color: #64748B;"
+
+
+def _style_smt(val: str) -> str:
+    if not isinstance(val, str):
+        return ""
+    if val.startswith("Positive"):
+        return "color: #047857; font-weight: 600;"
+    if val.startswith("Caution"):
+        return "color: #B45309; font-weight: 600;"
+    return "color: #64748B;"
+
+
+SMT_FILTER_OPTIONS = [
+    "All Picks (No Filter)",
+    "Positive SMT Only (Bullish SMT + Sector Washout)",
+    "Bullish SMT Only (Stock HL / Sector LL)",
+    "Exclude Caution (Drop Isolated LL)",
+]
+
+
+def _filter_by_smt(df: pd.DataFrame, smt_filter: str) -> pd.DataFrame:
+    if df.empty or "smt_code" not in df.columns or smt_filter == "All Picks (No Filter)":
+        return df
+    if smt_filter.startswith("Positive SMT"):
+        return df[df["smt_positive"].fillna(False)].copy()
+    if smt_filter.startswith("Bullish SMT Only"):
+        return df[df["smt_code"] == "BULL_SMT"].copy()
+    if smt_filter.startswith("Exclude Caution"):
+        return df[df["smt_code"] != "ISOLATED_LL"].copy()
+    return df
+
+
+def _render_smt_summary(df: pd.DataFrame, index_key: str, prefix: str = "Live"):
+    if df.empty or "smt_code" not in df.columns or index_key != "NIFTY_50":
+        return
+    pos_tks = [t.replace(".NS", "") for t in df.loc[df["smt_positive"].fillna(False), "ticker"].tolist()]
+    neg_tks = [t.replace(".NS", "") for t in df.loc[~df["smt_positive"].fillna(False), "ticker"].tolist()]
+    pos_txt = ", ".join(pos_tks) if pos_tks else "None"
+    neg_txt = ", ".join(neg_tks) if neg_tks else "None"
+    st.caption(
+        f"**{prefix} Sector SMT (42D) Breakdown:** "
+        f"Positive SMT (`Bullish SMT / Sector Washout`): **`{pos_txt}`** · "
+        f"Non-Positive (`Neutral / Caution Isolated LL`): **`{neg_txt}`**"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -595,7 +661,7 @@ with tab_live:
         '<div class="section-header">Live Portfolio Baskets — Regime Advisory &amp; All Entry Models</div>',
         unsafe_allow_html=True,
     )
-    b_col1, b_col2, b_col3, b_col4 = st.columns([0.95, 1.25, 1.15, 1.15])
+    b_col1, b_col2, b_col3, b_col4, b_col5 = st.columns([0.9, 1.15, 1.15, 1.05, 1.15])
     live_key = b_col1.selectbox(
         "Index Universe",
         options=[k for k, _, _, _ in TARGET_INDICES],
@@ -620,6 +686,12 @@ with tab_live:
         index=list(SHIELD_OPTIONS.keys()).index(shield_label),
         key="live_basket_shield",
     )
+    live_smt_filter = b_col5.selectbox(
+        "Sector SMT Filter (NIFTY 50)",
+        options=SMT_FILTER_OPTIONS,
+        index=0,
+        key="live_smt_filter",
+    )
     live_sel_code = SELECTION_OPTIONS[live_sel_label]
     live_mode_code = MODE_OPTIONS[live_mode_label]
     live_shield_code = SHIELD_OPTIONS[live_shield_label]
@@ -635,13 +707,16 @@ with tab_live:
         dma_shield=live_shield_code,
         constituents_volume=l_vol,
         selection_mode=live_sel_code,
+        sector_closes=(nifty_sectors if live_key == "NIFTY_50" else None),
     )
 
     # Render Live Regime & Shield Recommendation Card
     _render_advisory_box(live_res["live_regime"], live_mode_label, live_shield_label, title_prefix="Live")
 
     # Combined Active Portfolio Basket for the selected entry model + shield
-    comb_df = live_res["active_strategy_basket_df"]
+    comb_df_raw = live_res["active_strategy_basket_df"]
+    _render_smt_summary(comb_df_raw, live_key, prefix="Live Portfolio")
+    comb_df = _filter_by_smt(comb_df_raw, live_smt_filter)
     if not comb_df.empty:
         entry_d = comb_df["entry_date"].iloc[0]
         latest_d = comb_df["latest_date"].iloc[0]
@@ -655,6 +730,9 @@ with tab_live:
         disp_comb = pd.DataFrame(
             {
                 "Ticker": comb_df["ticker"],
+                "Sector": comb_df["sector"],
+                "Sector SMT (42D)": comb_df["smt_label"],
+                "SMT Mult": comb_df["smt_mult"].round(2),
                 "Active Leg(s)": comb_df["legs"],
                 "RelVol": comb_df["rel_vol"].round(2),
                 "Target Weight": (comb_df["portfolio_weight"] * 100).round(2),
@@ -664,8 +742,11 @@ with tab_live:
             }
         )
         st.dataframe(
-            disp_comb.style.map(_style_pct, subset=["Prior Mo Ret", "MTD Return"]).format(
+            disp_comb.style.map(_style_pct, subset=["Prior Mo Ret", "MTD Return"])
+            .map(_style_smt, subset=["Sector SMT (42D)"])
+            .format(
                 {
+                    "SMT Mult": "{:.2f}×",
                     "RelVol": "{:.2f}×",
                     "Target Weight": "{:.2f}%",
                     "Last Price": "{:,.2f}",
@@ -677,6 +758,8 @@ with tab_live:
             width="stretch",
             hide_index=True,
         )
+    elif not comb_df_raw.empty:
+        st.info(f"No live positions match the active Sector SMT Filter (`{live_smt_filter}`).")
     else:
         st.info("Active selection allocates **100% to Cash / Liquid Fund** this month (due to 4+ green-month pause or strict 50-DMA cash shield).")
 
@@ -688,15 +771,15 @@ with tab_live:
     row1_c1, row1_c2 = st.columns(2)
     row2_c1, row2_c2 = st.columns(2)
 
-    cur_df = live_res["current_picks_df"]
-    d1_df = live_res["delayed_1m_picks_df"]
-    d2_df = live_res["delayed_2m_picks_df"]
+    cur_df = _filter_by_smt(live_res["current_picks_df"], live_smt_filter)
+    d1_df = _filter_by_smt(live_res["delayed_1m_picks_df"], live_smt_filter)
+    d2_df = _filter_by_smt(live_res["delayed_2m_picks_df"], live_smt_filter)
     mtd_df = live_res["mtd_watchlist_df"]
 
     def _render_leg_table(container, title_txt: str, df_leg: pd.DataFrame):
         with container:
             if df_leg.empty:
-                st.info(f"Insufficient history for {title_txt}.")
+                st.info(f"No picks matching filter for {title_txt}.")
                 return
             sig_m = df_leg["signal_month"].iloc[0]
             avg_mtd = df_leg["mtd_ret"].mean() * 100
@@ -704,6 +787,8 @@ with tab_live:
             disp = pd.DataFrame(
                 {
                     "Ticker": df_leg["ticker"],
+                    "Sector": df_leg["sector"],
+                    "Sector SMT (42D)": df_leg["smt_label"],
                     "Price": df_leg["last_price"].round(2),
                     "RelVol": df_leg["rel_vol"].round(2),
                     "Signal Drop": (df_leg["signal_month_drop"] * 100).round(2),
@@ -712,7 +797,9 @@ with tab_live:
                 }
             )
             st.dataframe(
-                disp.style.map(_style_pct, subset=["Signal Drop", "MTD Ret"]).format(
+                disp.style.map(_style_pct, subset=["Signal Drop", "MTD Ret"])
+                .map(_style_smt, subset=["Sector SMT (42D)"])
+                .format(
                     {"Price": "{:,.2f}", "RelVol": "{:.2f}×", "Signal Drop": "{:+.2f}%", "MTD Ret": "{:+.2f}%", "Leg Wt": "{:.1f}%"},
                     na_rep="—",
                 ),
@@ -757,7 +844,7 @@ with tab_live:
         "and realized stock-by-stock contribution under your chosen execution model."
     )
 
-    h_c1, h_c2, h_c3, h_c4, h_c5 = st.columns([0.9, 1.25, 1.15, 1.05, 0.85])
+    h_c1, h_c2, h_c3, h_c4, h_c5, h_c6 = st.columns([0.85, 1.1, 1.1, 1.0, 0.75, 1.1])
     hist_key = h_c1.selectbox(
         "Historical Index",
         options=[k for k, _, _, _ in TARGET_INDICES],
@@ -800,8 +887,14 @@ with tab_live:
         index=0,
         key="hist_month_sel",
     )
+    hist_smt_filter = h_c6.selectbox(
+        "Sector SMT Filter (NIFTY 50)",
+        options=SMT_FILTER_OPTIONS,
+        index=0,
+        key="hist_smt_filter",
+    )
 
-    h_meta, h_basket_df = get_historical_month_basket(
+    h_meta, h_basket_df_raw = get_historical_month_basket(
         h_idx,
         h_const,
         entry_month=selected_hist_month,
@@ -812,10 +905,13 @@ with tab_live:
         dma_shield=hist_shield_code,
         constituents_volume=h_vol,
         selection_mode=hist_sel_code,
+        sector_closes=(nifty_sectors if hist_key == "NIFTY_50" else None),
     )
 
     if h_meta:
         _render_advisory_box(h_meta, hist_mode_label, hist_shield_label, title_prefix=f"Historical ({selected_hist_month})")
+        _render_smt_summary(h_basket_df_raw, hist_key, prefix=f"Historical ({selected_hist_month})")
+        h_basket_df = _filter_by_smt(h_basket_df_raw, hist_smt_filter)
 
         mk1, mk2, mk3, mk4, mk5 = st.columns(5)
         mk1.metric("Holding Window", f"{h_meta['entry_date']}", f"→ {h_meta['exit_date']}")
@@ -833,11 +929,13 @@ with tab_live:
         mk5.metric("Equity / Cash", f"{(1-h_meta['cash_weight'])*100:.0f}% / {h_meta['cash_weight']*100:.0f}%")
 
         if not h_basket_df.empty:
-            hb_c1, hb_c2 = st.columns([1.45, 1.0])
+            hb_c1, hb_c2 = st.columns([1.55, 1.0])
             with hb_c1:
                 disp_hb = pd.DataFrame(
                     {
                         "Ticker": h_basket_df["ticker"],
+                        "Sector": h_basket_df["sector"],
+                        "Sector SMT (42D)": h_basket_df["smt_label"],
                         "Leg": h_basket_df["leg"],
                         "Signal Mo": h_basket_df["signal_month"],
                         "RelVol": h_basket_df["rel_vol"].round(2),
@@ -850,7 +948,9 @@ with tab_live:
                     }
                 )
                 st.dataframe(
-                    disp_hb.style.map(_style_pct, subset=["Signal Drop", "Realized Ret", "Contribution"]).format(
+                    disp_hb.style.map(_style_pct, subset=["Signal Drop", "Realized Ret", "Contribution"])
+                    .map(_style_smt, subset=["Sector SMT (42D)"])
+                    .format(
                         {
                             "RelVol": "{:.2f}×",
                             "Signal Drop": "{:+.2f}%",
@@ -883,6 +983,8 @@ with tab_live:
                 )
                 fig_cb.update_layout(**PLOTLY_LAYOUT, height=340, showlegend=False)
                 st.plotly_chart(fig_cb, width="stretch")
+        elif not h_basket_df_raw.empty:
+            st.info(f"No positions in {selected_hist_month} match `{hist_smt_filter}`.")
         else:
             st.info("No active equity positions in this month (100% Cash due to exhaustion pause or risk shield).")
 
@@ -902,6 +1004,7 @@ with tab_live:
         dma_shield=hist_shield_code,
         constituents_volume=h_vol,
         selection_mode=hist_sel_code,
+        sector_closes=(nifty_sectors if hist_key == "NIFTY_50" else None),
     )
     hm_df = hist_full_res["monthly_df"]
     if not hm_df.empty:
@@ -1149,6 +1252,7 @@ with tab_cal:
             dma_shield=shield_val,
             constituents_volume=lab_vol,
             selection_mode=selection_val,
+            sector_closes=(nifty_sectors if lab_key == "NIFTY_50" else None),
         )
         sm = r_m["strategy_metrics"]
         ew = r_m["ew_metrics"]

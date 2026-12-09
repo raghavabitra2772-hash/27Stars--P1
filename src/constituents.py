@@ -465,3 +465,85 @@ def fetch_index_and_constituents(
         cache_path,
     )
     return index_series, const_df, dropped
+
+
+NIFTY_SECTOR_TICKERS: Dict[str, str] = {
+    "IT": "^CNXIT",
+    "BANK": "^NSEBANK",
+    "AUTO": "^CNXAUTO",
+    "PHARMA": "^CNXPHARMA",
+    "FMCG": "^CNXFMCG",
+    "METAL": "^CNXMETAL",
+    "ENERGY": "^CNXENERGY",
+    "INFRA": "^CNXINFRA",
+    "NIFTY": "^NSEI",
+}
+
+NIFTY_STOCK_TO_SECTOR: Dict[str, str] = {
+    "TCS.NS": "IT", "INFY.NS": "IT", "HCLTECH.NS": "IT", "WIPRO.NS": "IT", "TECHM.NS": "IT",
+    "HDFCBANK.NS": "BANK", "ICICIBANK.NS": "BANK", "SBIN.NS": "BANK", "KOTAKBANK.NS": "BANK",
+    "AXISBANK.NS": "BANK", "INDUSINDBK.NS": "BANK", "BAJFINANCE.NS": "BANK", "BAJAJFINSV.NS": "BANK",
+    "HDFCLIFE.NS": "BANK", "SBILIFE.NS": "BANK", "SHRIRAMFIN.NS": "BANK", "JIOFIN.NS": "BANK",
+    "MARUTI.NS": "AUTO", "M&M.NS": "AUTO", "BAJAJ-AUTO.NS": "AUTO", "EICHERMOT.NS": "AUTO",
+    "HEROMOTOCO.NS": "AUTO", "TMPV.NS": "AUTO", "TATAMOTORS.NS": "AUTO",
+    "SUNPHARMA.NS": "PHARMA", "CIPLA.NS": "PHARMA", "DRREDDY.NS": "PHARMA", "APOLLOHOSP.NS": "PHARMA",
+    "HINDUNILVR.NS": "FMCG", "ITC.NS": "FMCG", "NESTLEIND.NS": "FMCG", "TATACONSUM.NS": "FMCG",
+    "TRENT.NS": "FMCG", "TITAN.NS": "FMCG", "ASIANPAINT.NS": "FMCG",
+    "TATASTEEL.NS": "METAL", "JSWSTEEL.NS": "METAL", "HINDALCO.NS": "METAL",
+    "RELIANCE.NS": "ENERGY", "ONGC.NS": "ENERGY", "NTPC.NS": "ENERGY", "POWERGRID.NS": "ENERGY",
+    "COALINDIA.NS": "ENERGY", "BPCL.NS": "ENERGY",
+    "LT.NS": "INFRA", "ULTRACEMCO.NS": "INFRA", "GRASIM.NS": "INFRA", "ADANIPORTS.NS": "INFRA",
+    "ADANIENT.NS": "INFRA", "BEL.NS": "INFRA", "BHARTIARTL.NS": "INFRA",
+}
+
+
+def fetch_nifty_sectors(
+    period: str = "5y",
+    use_cache: bool = True,
+    cache_max_age_hours: int = 24,
+) -> pd.DataFrame:
+    """Fetch daily Close prices for NIFTY sectoral indices (used for Stock-vs-Sector SMT)."""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    cache_path = DATA_DIR / f"NIFTY_SECTORS_{period}.pkl"
+    snap_path = DATA_DIR / "snapshots" / "NIFTY_SECTORS_5y.parquet"
+
+    if use_cache and cache_path.exists():
+        mtime = datetime.fromtimestamp(cache_path.stat().st_mtime)
+        if datetime.now() - mtime < timedelta(hours=cache_max_age_hours):
+            obj = pd.read_pickle(cache_path)
+            if isinstance(obj, pd.DataFrame) and not obj.empty:
+                return obj
+
+    if use_cache and period == "5y" and snap_path.exists():
+        return pd.read_parquet(snap_path)
+
+    # Also check if 15y cache exists locally when requesting 5y/10y
+    cache_15 = DATA_DIR / "NIFTY_SECTORS_15y.pkl"
+    if use_cache and cache_15.exists() and period in ("5y", "10y"):
+        df15 = pd.read_pickle(cache_15)
+        if isinstance(df15, pd.DataFrame) and not df15.empty:
+            yrs = 5 if period == "5y" else 10
+            cutoff = df15.index[-1] - pd.DateOffset(years=yrs)
+            return df15[df15.index >= cutoff].copy()
+
+    try:
+        raw = yf.download(
+            tickers=list(NIFTY_SECTOR_TICKERS.values()),
+            period=period,
+            interval="1d",
+            auto_adjust=True,
+            progress=False,
+            threads=True,
+        )
+        closes = _extract_field_prices(raw, list(NIFTY_SECTOR_TICKERS.values()), "Close")
+        rev_map = {v: k for k, v in NIFTY_SECTOR_TICKERS.items()}
+        sec_df = closes.rename(columns=rev_map).ffill(limit=5)
+        if not sec_df.empty:
+            pd.to_pickle(sec_df, cache_path)
+            return sec_df
+    except Exception:
+        pass
+
+    if snap_path.exists():
+        return pd.read_parquet(snap_path)
+    return pd.DataFrame()

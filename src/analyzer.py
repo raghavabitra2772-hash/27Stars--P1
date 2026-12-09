@@ -9,6 +9,8 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
+from src.constituents import NIFTY_STOCK_TO_SECTOR
+
 HORIZONS: Dict[str, int] = {
     "1W": 5,
     "2W": 10,
@@ -701,6 +703,64 @@ def _evaluate_regime_at_month(
     }
 
 
+def classify_sector_smt_at_date(
+    stock_series: pd.Series,
+    sector_series: pd.Series,
+    dt: pd.Timestamp,
+    half_win: int = 21,
+) -> Tuple[str, str, bool, float]:
+    """Classify 42D (21v21) Stock-vs-Sector SMT Divergence at `dt`.
+
+    Returns:
+        (smt_code, smt_label, smt_positive, weight_multiplier)
+    """
+    if stock_series is None or sector_series is None or dt not in stock_series.index:
+        return "UNAVAILABLE", "N/A (No Sector Data)", False, 1.0
+    pos = stock_series.index.get_loc(dt)
+    if not isinstance(pos, (int, np.integer)) or pos < half_win * 2:
+        return "UNAVAILABLE", "N/A (Insufficient History)", False, 1.0
+
+    stk_w1 = stock_series.iloc[pos - half_win * 2 + 1 : pos - half_win + 1]
+    stk_w2 = stock_series.iloc[pos - half_win + 1 : pos + 1]
+    sec_w1 = sector_series.iloc[pos - half_win * 2 + 1 : pos - half_win + 1]
+    sec_w2 = sector_series.iloc[pos - half_win + 1 : pos + 1]
+    if stk_w1.isna().all() or stk_w2.isna().all() or sec_w1.isna().all() or sec_w2.isna().all():
+        return "UNAVAILABLE", "N/A (Missing Data)", False, 1.0
+
+    stk_ll = float(stk_w2.min()) < float(stk_w1.min())
+    sec_ll = float(sec_w2.min()) < float(sec_w1.min())
+    if (not stk_ll) and sec_ll:
+        return "BULL_SMT", "Positive · Bullish SMT (Stock HL)", True, 1.50
+    if stk_ll and sec_ll:
+        return "DOUBLE_LL", "Positive · Sector Washout (Double LL)", True, 1.25
+    if (not stk_ll) and (not sec_ll):
+        return "DOUBLE_HL", "Neutral (Double HL)", False, 1.00
+    return "ISOLATED_LL", "Caution · Isolated LL (Sector HL)", False, 0.50
+
+
+def get_stock_sector_smt_info(
+    ticker: str,
+    dt: pd.Timestamp,
+    constituents_close: pd.DataFrame,
+    sector_closes: Optional[pd.DataFrame],
+    half_win: int = 21,
+) -> Tuple[str, str, str, bool, float]:
+    """Return (sector_name, smt_code, smt_label, smt_positive, smt_mult) for `ticker` at `dt`."""
+    sec = NIFTY_STOCK_TO_SECTOR.get(ticker)
+    if sec is None or sector_closes is None or sector_closes.empty:
+        return (sec or "—"), "UNAVAILABLE", "N/A (NIFTY 50 Only)", False, 1.0
+    if sec not in sector_closes.columns:
+        sec = "NIFTY" if "NIFTY" in sector_closes.columns else None
+    if sec is None or ticker not in constituents_close.columns:
+        return "—", "UNAVAILABLE", "N/A (No Sector Data)", False, 1.0
+
+    sec_aligned = sector_closes[sec].reindex(constituents_close.index).ffill()
+    code, label, is_pos, mult = classify_sector_smt_at_date(
+        constituents_close[ticker], sec_aligned, dt, half_win=half_win
+    )
+    return sec, code, label, is_pos, mult
+
+
 def _compute_rel_vol(constituents_volume: Optional[pd.DataFrame]) -> Optional[pd.DataFrame]:
     """Compute Relative Volume: 21-day avg volume / 126-day avg volume."""
     if constituents_volume is None or constituents_volume.empty:
@@ -750,6 +810,7 @@ def run_enhanced_monthly_strategy(
     dma_shield: str = "none",
     constituents_volume: Optional[pd.DataFrame] = None,
     selection_mode: str = "raw",
+    sector_closes: Optional[pd.DataFrame] = None,
 ) -> dict:
     """Monthly worst-performer strategy supporting Equal/Inverse-Vol weighting,
     static or dynamic lag/averaging modes, DMA risk shields, transaction costs,
@@ -801,6 +862,18 @@ def run_enhanced_monthly_strategy(
             rv = rel_vol_df.loc[dt].reindex(picks).replace(0, np.nan).dropna()
             if len(rv) == len(picks) and rv.sum() > 0:
                 return rv / rv.sum()
+        elif weighting in ("smt", "smt_relvol"):
+            mults = pd.Series(
+                [get_stock_sector_smt_info(tk, dt, constituents_close, sector_closes)[4] for tk in picks],
+                index=picks,
+                dtype=float,
+            )
+            if weighting == "smt_relvol" and rel_vol_df is not None and dt in rel_vol_df.index:
+                rv = rel_vol_df.loc[dt].reindex(picks).replace(0, np.nan)
+                if rv.notna().all() and (rv > 0).all():
+                    mults = mults * rv
+            if mults.sum() > 0:
+                return mults / mults.sum()
         return pd.Series(1.0 / len(picks), index=picks)
 
     n_rebal = len(rebal_dates)
@@ -1012,6 +1085,10 @@ def run_enhanced_monthly_strategy(
                 if rv_sig is not None
                 else np.full(len(s_picks), np.nan)
             )
+            smt_infos = [
+                get_stock_sector_smt_info(tk, last_end, constituents_close, sector_closes)
+                for tk in s_picks
+            ]
             return pd.DataFrame(
                 {
                     "ticker": s_picks,
@@ -1019,6 +1096,11 @@ def run_enhanced_monthly_strategy(
                     "signal_month": sig_end.strftime("%Y-%m"),
                     "entry_date": last_end.strftime("%Y-%m-%d"),
                     "latest_date": latest_dt.strftime("%Y-%m-%d"),
+                    "sector": [x[0] for x in smt_infos],
+                    "smt_code": [x[1] for x in smt_infos],
+                    "smt_label": [x[2] for x in smt_infos],
+                    "smt_positive": [x[3] for x in smt_infos],
+                    "smt_mult": [x[4] for x in smt_infos],
                     "signal_month_drop": s_rets.reindex(s_picks).values,
                     "prior_month_ret": prev_m_rets.reindex(s_picks).values,
                     "mtd_ret": mtd_rets.reindex(s_picks).values,
@@ -1055,6 +1137,11 @@ def run_enhanced_monthly_strategy(
                 comb.groupby("ticker", as_index=False)
                 .agg(
                     legs=("leg", lambda s: " + ".join(dict.fromkeys(s))),
+                    sector=("sector", "first"),
+                    smt_code=("smt_code", "first"),
+                    smt_label=("smt_label", "first"),
+                    smt_positive=("smt_positive", "first"),
+                    smt_mult=("smt_mult", "first"),
                     portfolio_weight=("portfolio_weight", "sum"),
                     last_price=("last_price", "first"),
                     rel_vol=("rel_vol", "first"),
@@ -1118,6 +1205,7 @@ def get_historical_month_basket(
     dma_shield: str = "50dma_half",
     constituents_volume: Optional[pd.DataFrame] = None,
     selection_mode: str = "raw",
+    sector_closes: Optional[pd.DataFrame] = None,
 ) -> Tuple[dict, pd.DataFrame]:
     """Reconstruct the exact portfolio basket and regime advisory for any historical month."""
     month_periods = index_close.index.to_period("M")
@@ -1191,6 +1279,17 @@ def get_historical_month_basket(
             elif weighting == "rel_vol" and rv_sig is not None:
                 rv_p = rv_sig.reindex(picks).replace(0, np.nan).dropna()
                 w = (rv_p / rv_p.sum()) if (len(rv_p) == len(picks) and rv_p.sum() > 0) else pd.Series(1.0 / len(picks), index=picks)
+            elif weighting in ("smt", "smt_relvol"):
+                mults = pd.Series(
+                    [get_stock_sector_smt_info(tk, entry_dt, constituents_close, sector_closes)[4] for tk in picks],
+                    index=picks,
+                    dtype=float,
+                )
+                if weighting == "smt_relvol" and rv_sig is not None:
+                    rv_p = rv_sig.reindex(picks).replace(0, np.nan)
+                    if rv_p.notna().all() and (rv_p > 0).all():
+                        mults = mults * rv_p
+                w = (mults / mults.sum()) if mults.sum() > 0 else pd.Series(1.0 / len(picks), index=picks)
             else:
                 w = pd.Series(1.0 / len(picks), index=picks)
 
@@ -1200,11 +1299,19 @@ def get_historical_month_basket(
                 held_r = float(next_stk_rets.get(ticker, np.nan))
                 pw = float(w.loc[ticker]) * cohort_w * scale
                 rv_val = float(rv_sig.get(ticker, np.nan)) if rv_sig is not None else np.nan
+                sec_n, smt_c, smt_l, smt_pos, smt_m = get_stock_sector_smt_info(
+                    ticker, entry_dt, constituents_close, sector_closes
+                )
                 rows.append(
                     {
                         "ticker": ticker,
                         "leg": f"{lag_m}M",
                         "signal_month": sig_end.strftime("%Y-%m"),
+                        "sector": sec_n,
+                        "smt_code": smt_c,
+                        "smt_label": smt_l,
+                        "smt_positive": smt_pos,
+                        "smt_mult": smt_m,
                         "signal_drop": float(sig_stk_rets.loc[ticker]),
                         "rel_vol": rv_val,
                         "entry_price": p_entry,
