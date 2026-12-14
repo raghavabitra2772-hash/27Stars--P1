@@ -10,6 +10,7 @@ import streamlit as st
 
 from src.analyzer import get_historical_month_basket, run_enhanced_monthly_strategy
 from src.constituents import INDICES, fetch_index_and_constituents_with_volume, fetch_nifty_sectors
+from src.nwog_macro import fetch_nifty_nwog_macro_zones
 from src.repository import REPO_DIR, generate_all_repositories
 
 st.set_page_config(
@@ -269,12 +270,14 @@ with st.sidebar:
         options=[
             "Equal Weight",
             "Relative-Volume Weighted (RelVol)",
+            "Trifecta (SMT + Pure Bull NWOG/Macro 1.5× + RelVol)",
+            "RelVol + Pure Bull NWOG/Macro 1.5×",
             "Sector SMT (42D) + RelVol Combined",
             "Sector SMT (42D) Tilted",
             "Inverse Volatility (20-Day)",
         ],
         index=0,
-        help="Sector SMT (42D) tilts weights: 1.50x Bullish SMT (Stock HL), 1.25x Sector Washout (Double LL), 1.00x Neutral, 0.50x Isolated LL (NIFTY 50).",
+        help="Trifecta combines RelVol × Sector SMT (42D) × 1.50x Pure Bull NWOG/Macro boost (zero penalty on non-zone stocks, NIFTY 50).",
     )
     cost_bps = st.slider(
         "Round-Trip Transaction Cost (bps)",
@@ -304,15 +307,23 @@ with st.sidebar:
     )
 
 weighting_val = (
-    "smt_relvol"
-    if "Combined" in weighting_label
+    "trifecta"
+    if "Trifecta" in weighting_label
     else (
-        "smt"
-        if "Sector SMT" in weighting_label
+        "relvol_nwog"
+        if "RelVol + Pure Bull" in weighting_label
         else (
-            "rel_vol"
-            if "Relative-Volume" in weighting_label
-            else ("inv_vol" if "Inverse" in weighting_label else "equal")
+            "smt_relvol"
+            if "Combined" in weighting_label
+            else (
+                "smt"
+                if "Sector SMT" in weighting_label
+                else (
+                    "rel_vol"
+                    if "Relative-Volume" in weighting_label
+                    else ("inv_vol" if "Inverse" in weighting_label else "equal")
+                )
+            )
         )
     )
 )
@@ -337,6 +348,11 @@ def load_nifty_sectors(lookback: str, refresh_token: bool) -> pd.DataFrame:
     return fetch_nifty_sectors(period=lookback, use_cache=not refresh_token)
 
 
+@st.cache_data(ttl=3600, show_spinner="Building NIFTY NWOG & CPI/FOMC Macro zones...")
+def load_nifty_nwog_zones(lookback: str, refresh_token: bool) -> dict:
+    return fetch_nifty_nwog_macro_zones(period=lookback, use_cache=not refresh_token)
+
+
 @st.cache_data(ttl=3600, show_spinner="Loading 15-year constituent repository...")
 def load_15y_repository(force_rebuild: bool) -> pd.DataFrame:
     master_path = REPO_DIR / "all_indices_15y_worst_performers.csv"
@@ -347,6 +363,7 @@ def load_15y_repository(force_rebuild: bool) -> pd.DataFrame:
 
 market_data = load_all_three(period, force_refresh)
 nifty_sectors = load_nifty_sectors(period, force_refresh)
+nifty_nwog_zones = load_nifty_nwog_zones(period, force_refresh)
 repo_master_df = load_15y_repository(rebuild_repo)
 
 results: dict = {}
@@ -364,6 +381,7 @@ for key, _, _, _ in TARGET_INDICES:
         constituents_volume=vol,
         selection_mode=selection_val,
         sector_closes=(nifty_sectors if key == "NIFTY_50" else None),
+        nwog_macro_zones=(nifty_nwog_zones if key == "NIFTY_50" else None),
     )
 
 
@@ -380,15 +398,16 @@ def _style_pct(val: float) -> str:
 def _style_smt(val: str) -> str:
     if not isinstance(val, str):
         return ""
-    if val.startswith("Positive"):
+    if val.startswith("Positive") or val.startswith("Pure Bull"):
         return "color: #047857; font-weight: 600;"
-    if val.startswith("Caution"):
+    if val.startswith("Caution") or val.startswith("Bear Combo"):
         return "color: #B45309; font-weight: 600;"
     return "color: #64748B;"
 
 
 SMT_FILTER_OPTIONS = [
     "All Picks (No Filter)",
+    "Pure Bull NWOG + Macro Only (1.50× Boost)",
     "Positive SMT Only (Bullish SMT + Sector Washout)",
     "Bullish SMT Only (Stock HL / Sector LL)",
     "Exclude Caution (Drop Isolated LL)",
@@ -396,7 +415,11 @@ SMT_FILTER_OPTIONS = [
 
 
 def _filter_by_smt(df: pd.DataFrame, smt_filter: str) -> pd.DataFrame:
-    if df.empty or "smt_code" not in df.columns or smt_filter == "All Picks (No Filter)":
+    if df.empty or smt_filter == "All Picks (No Filter)":
+        return df
+    if smt_filter.startswith("Pure Bull NWOG") and "nwog_pure_bull" in df.columns:
+        return df[df["nwog_pure_bull"].fillna(False)].copy()
+    if "smt_code" not in df.columns:
         return df
     if smt_filter.startswith("Positive SMT"):
         return df[df["smt_positive"].fillna(False)].copy()
@@ -414,10 +437,15 @@ def _render_smt_summary(df: pd.DataFrame, index_key: str, prefix: str = "Live"):
     neg_tks = [t.replace(".NS", "") for t in df.loc[~df["smt_positive"].fillna(False), "ticker"].tolist()]
     pos_txt = ", ".join(pos_tks) if pos_tks else "None"
     neg_txt = ", ".join(neg_tks) if neg_tks else "None"
+    nw_txt = "None"
+    if "nwog_pure_bull" in df.columns:
+        pb_tks = [t.replace(".NS", "") for t in df.loc[df["nwog_pure_bull"].fillna(False), "ticker"].tolist()]
+        nw_txt = ", ".join(pb_tks) if pb_tks else "None"
     st.caption(
-        f"**{prefix} Sector SMT (42D) Breakdown:** "
-        f"Positive SMT (`Bullish SMT / Sector Washout`): **`{pos_txt}`** · "
-        f"Non-Positive (`Neutral / Caution Isolated LL`): **`{neg_txt}`**"
+        f"**{prefix} Confirmation Breakdown:** "
+        f"Positive Sector SMT: **`{pos_txt}`** · "
+        f"Non-Positive SMT: **`{neg_txt}`** · "
+        f"Pure Bull NWOG + Macro (`1.50×` Boost): **`{nw_txt}`**"
     )
 
 
@@ -687,7 +715,7 @@ with tab_live:
         key="live_basket_shield",
     )
     live_smt_filter = b_col5.selectbox(
-        "Sector SMT Filter (NIFTY 50)",
+        "SMT / NWOG Filter (NIFTY 50)",
         options=SMT_FILTER_OPTIONS,
         index=0,
         key="live_smt_filter",
@@ -708,6 +736,7 @@ with tab_live:
         constituents_volume=l_vol,
         selection_mode=live_sel_code,
         sector_closes=(nifty_sectors if live_key == "NIFTY_50" else None),
+        nwog_macro_zones=(nifty_nwog_zones if live_key == "NIFTY_50" else None),
     )
 
     # Render Live Regime & Shield Recommendation Card
@@ -732,7 +761,8 @@ with tab_live:
                 "Ticker": comb_df["ticker"],
                 "Sector": comb_df["sector"],
                 "Sector SMT (42D)": comb_df["smt_label"],
-                "SMT Mult": comb_df["smt_mult"].round(2),
+                "NWOG + Macro": comb_df["nwog_label"],
+                "Bull Zone (₹)": comb_df["nwog_zone"],
                 "Active Leg(s)": comb_df["legs"],
                 "RelVol": comb_df["rel_vol"].round(2),
                 "Target Weight": (comb_df["portfolio_weight"] * 100).round(2),
@@ -743,10 +773,9 @@ with tab_live:
         )
         st.dataframe(
             disp_comb.style.map(_style_pct, subset=["Prior Mo Ret", "MTD Return"])
-            .map(_style_smt, subset=["Sector SMT (42D)"])
+            .map(_style_smt, subset=["Sector SMT (42D)", "NWOG + Macro"])
             .format(
                 {
-                    "SMT Mult": "{:.2f}×",
                     "RelVol": "{:.2f}×",
                     "Target Weight": "{:.2f}%",
                     "Last Price": "{:,.2f}",
@@ -789,6 +818,7 @@ with tab_live:
                     "Ticker": df_leg["ticker"],
                     "Sector": df_leg["sector"],
                     "Sector SMT (42D)": df_leg["smt_label"],
+                    "NWOG + Macro": df_leg["nwog_label"],
                     "Price": df_leg["last_price"].round(2),
                     "RelVol": df_leg["rel_vol"].round(2),
                     "Signal Drop": (df_leg["signal_month_drop"] * 100).round(2),
@@ -798,7 +828,7 @@ with tab_live:
             )
             st.dataframe(
                 disp.style.map(_style_pct, subset=["Signal Drop", "MTD Ret"])
-                .map(_style_smt, subset=["Sector SMT (42D)"])
+                .map(_style_smt, subset=["Sector SMT (42D)", "NWOG + Macro"])
                 .format(
                     {"Price": "{:,.2f}", "RelVol": "{:.2f}×", "Signal Drop": "{:+.2f}%", "MTD Ret": "{:+.2f}%", "Leg Wt": "{:.1f}%"},
                     na_rep="—",
@@ -888,7 +918,7 @@ with tab_live:
         key="hist_month_sel",
     )
     hist_smt_filter = h_c6.selectbox(
-        "Sector SMT Filter (NIFTY 50)",
+        "SMT / NWOG Filter (NIFTY 50)",
         options=SMT_FILTER_OPTIONS,
         index=0,
         key="hist_smt_filter",
@@ -906,6 +936,7 @@ with tab_live:
         constituents_volume=h_vol,
         selection_mode=hist_sel_code,
         sector_closes=(nifty_sectors if hist_key == "NIFTY_50" else None),
+        nwog_macro_zones=(nifty_nwog_zones if hist_key == "NIFTY_50" else None),
     )
 
     if h_meta:
@@ -929,13 +960,15 @@ with tab_live:
         mk5.metric("Equity / Cash", f"{(1-h_meta['cash_weight'])*100:.0f}% / {h_meta['cash_weight']*100:.0f}%")
 
         if not h_basket_df.empty:
-            hb_c1, hb_c2 = st.columns([1.55, 1.0])
+            hb_c1, hb_c2 = st.columns([1.6, 1.0])
             with hb_c1:
                 disp_hb = pd.DataFrame(
                     {
                         "Ticker": h_basket_df["ticker"],
                         "Sector": h_basket_df["sector"],
                         "Sector SMT (42D)": h_basket_df["smt_label"],
+                        "NWOG + Macro": h_basket_df["nwog_label"],
+                        "Bull Zone (₹)": h_basket_df["nwog_zone"],
                         "Leg": h_basket_df["leg"],
                         "Signal Mo": h_basket_df["signal_month"],
                         "RelVol": h_basket_df["rel_vol"].round(2),
@@ -949,7 +982,7 @@ with tab_live:
                 )
                 st.dataframe(
                     disp_hb.style.map(_style_pct, subset=["Signal Drop", "Realized Ret", "Contribution"])
-                    .map(_style_smt, subset=["Sector SMT (42D)"])
+                    .map(_style_smt, subset=["Sector SMT (42D)", "NWOG + Macro"])
                     .format(
                         {
                             "RelVol": "{:.2f}×",
@@ -1005,6 +1038,7 @@ with tab_live:
         constituents_volume=h_vol,
         selection_mode=hist_sel_code,
         sector_closes=(nifty_sectors if hist_key == "NIFTY_50" else None),
+        nwog_macro_zones=(nifty_nwog_zones if hist_key == "NIFTY_50" else None),
     )
     hm_df = hist_full_res["monthly_df"]
     if not hm_df.empty:
@@ -1253,6 +1287,7 @@ with tab_cal:
             constituents_volume=lab_vol,
             selection_mode=selection_val,
             sector_closes=(nifty_sectors if lab_key == "NIFTY_50" else None),
+            nwog_macro_zones=(nifty_nwog_zones if lab_key == "NIFTY_50" else None),
         )
         sm = r_m["strategy_metrics"]
         ew = r_m["ew_metrics"]

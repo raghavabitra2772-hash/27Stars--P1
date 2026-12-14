@@ -10,6 +10,7 @@ import pandas as pd
 from scipy import stats
 
 from src.constituents import NIFTY_STOCK_TO_SECTOR
+from src.nwog_macro import evaluate_nwog_macro_at_date
 
 HORIZONS: Dict[str, int] = {
     "1W": 5,
@@ -811,6 +812,7 @@ def run_enhanced_monthly_strategy(
     constituents_volume: Optional[pd.DataFrame] = None,
     selection_mode: str = "raw",
     sector_closes: Optional[pd.DataFrame] = None,
+    nwog_macro_zones: Optional[dict] = None,
 ) -> dict:
     """Monthly worst-performer strategy supporting Equal/Inverse-Vol weighting,
     static or dynamic lag/averaging modes, DMA risk shields, transaction costs,
@@ -862,13 +864,28 @@ def run_enhanced_monthly_strategy(
             rv = rel_vol_df.loc[dt].reindex(picks).replace(0, np.nan).dropna()
             if len(rv) == len(picks) and rv.sum() > 0:
                 return rv / rv.sum()
-        elif weighting in ("smt", "smt_relvol"):
-            mults = pd.Series(
-                [get_stock_sector_smt_info(tk, dt, constituents_close, sector_closes)[4] for tk in picks],
-                index=picks,
-                dtype=float,
-            )
-            if weighting == "smt_relvol" and rel_vol_df is not None and dt in rel_vol_df.index:
+        elif weighting in ("smt", "smt_relvol", "trifecta", "relvol_nwog"):
+            if weighting == "relvol_nwog":
+                mults = pd.Series(1.0, index=picks, dtype=float)
+            else:
+                mults = pd.Series(
+                    [get_stock_sector_smt_info(tk, dt, constituents_close, sector_closes)[4] for tk in picks],
+                    index=picks,
+                    dtype=float,
+                )
+            if weighting in ("trifecta", "relvol_nwog") and nwog_macro_zones:
+                nw_mults = pd.Series(
+                    [
+                        evaluate_nwog_macro_at_date(
+                            tk, dt, float(constituents_close.loc[dt, tk]), nwog_macro_zones
+                        )[3]
+                        for tk in picks
+                    ],
+                    index=picks,
+                    dtype=float,
+                )
+                mults = mults * nw_mults
+            if weighting in ("smt_relvol", "trifecta", "relvol_nwog") and rel_vol_df is not None and dt in rel_vol_df.index:
                 rv = rel_vol_df.loc[dt].reindex(picks).replace(0, np.nan)
                 if rv.notna().all() and (rv > 0).all():
                     mults = mults * rv
@@ -1089,6 +1106,12 @@ def run_enhanced_monthly_strategy(
                 get_stock_sector_smt_info(tk, last_end, constituents_close, sector_closes)
                 for tk in s_picks
             ]
+            nw_infos = [
+                evaluate_nwog_macro_at_date(
+                    tk, last_end, float(constituents_close.loc[last_end, tk]), nwog_macro_zones
+                )
+                for tk in s_picks
+            ]
             return pd.DataFrame(
                 {
                     "ticker": s_picks,
@@ -1101,6 +1124,11 @@ def run_enhanced_monthly_strategy(
                     "smt_label": [x[2] for x in smt_infos],
                     "smt_positive": [x[3] for x in smt_infos],
                     "smt_mult": [x[4] for x in smt_infos],
+                    "nwog_code": [x[0] for x in nw_infos],
+                    "nwog_label": [x[1] for x in nw_infos],
+                    "nwog_pure_bull": [x[2] for x in nw_infos],
+                    "nwog_mult": [x[3] for x in nw_infos],
+                    "nwog_zone": [x[4] for x in nw_infos],
                     "signal_month_drop": s_rets.reindex(s_picks).values,
                     "prior_month_ret": prev_m_rets.reindex(s_picks).values,
                     "mtd_ret": mtd_rets.reindex(s_picks).values,
@@ -1142,6 +1170,11 @@ def run_enhanced_monthly_strategy(
                     smt_label=("smt_label", "first"),
                     smt_positive=("smt_positive", "first"),
                     smt_mult=("smt_mult", "first"),
+                    nwog_code=("nwog_code", "first"),
+                    nwog_label=("nwog_label", "first"),
+                    nwog_pure_bull=("nwog_pure_bull", "first"),
+                    nwog_mult=("nwog_mult", "first"),
+                    nwog_zone=("nwog_zone", "first"),
                     portfolio_weight=("portfolio_weight", "sum"),
                     last_price=("last_price", "first"),
                     rel_vol=("rel_vol", "first"),
@@ -1206,6 +1239,7 @@ def get_historical_month_basket(
     constituents_volume: Optional[pd.DataFrame] = None,
     selection_mode: str = "raw",
     sector_closes: Optional[pd.DataFrame] = None,
+    nwog_macro_zones: Optional[dict] = None,
 ) -> Tuple[dict, pd.DataFrame]:
     """Reconstruct the exact portfolio basket and regime advisory for any historical month."""
     month_periods = index_close.index.to_period("M")
@@ -1279,13 +1313,28 @@ def get_historical_month_basket(
             elif weighting == "rel_vol" and rv_sig is not None:
                 rv_p = rv_sig.reindex(picks).replace(0, np.nan).dropna()
                 w = (rv_p / rv_p.sum()) if (len(rv_p) == len(picks) and rv_p.sum() > 0) else pd.Series(1.0 / len(picks), index=picks)
-            elif weighting in ("smt", "smt_relvol"):
-                mults = pd.Series(
-                    [get_stock_sector_smt_info(tk, entry_dt, constituents_close, sector_closes)[4] for tk in picks],
-                    index=picks,
-                    dtype=float,
-                )
-                if weighting == "smt_relvol" and rv_sig is not None:
+            elif weighting in ("smt", "smt_relvol", "trifecta", "relvol_nwog"):
+                if weighting == "relvol_nwog":
+                    mults = pd.Series(1.0, index=picks, dtype=float)
+                else:
+                    mults = pd.Series(
+                        [get_stock_sector_smt_info(tk, entry_dt, constituents_close, sector_closes)[4] for tk in picks],
+                        index=picks,
+                        dtype=float,
+                    )
+                if weighting in ("trifecta", "relvol_nwog") and nwog_macro_zones:
+                    nw_mults = pd.Series(
+                        [
+                            evaluate_nwog_macro_at_date(
+                                tk, entry_dt, float(constituents_close.loc[entry_dt, tk]), nwog_macro_zones
+                            )[3]
+                            for tk in picks
+                        ],
+                        index=picks,
+                        dtype=float,
+                    )
+                    mults = mults * nw_mults
+                if weighting in ("smt_relvol", "trifecta", "relvol_nwog") and rv_sig is not None:
                     rv_p = rv_sig.reindex(picks).replace(0, np.nan)
                     if rv_p.notna().all() and (rv_p > 0).all():
                         mults = mults * rv_p
@@ -1302,6 +1351,9 @@ def get_historical_month_basket(
                 sec_n, smt_c, smt_l, smt_pos, smt_m = get_stock_sector_smt_info(
                     ticker, entry_dt, constituents_close, sector_closes
                 )
+                nw_c, nw_l, nw_pb, nw_m, nw_z = evaluate_nwog_macro_at_date(
+                    ticker, entry_dt, p_entry, nwog_macro_zones
+                )
                 rows.append(
                     {
                         "ticker": ticker,
@@ -1312,6 +1364,11 @@ def get_historical_month_basket(
                         "smt_label": smt_l,
                         "smt_positive": smt_pos,
                         "smt_mult": smt_m,
+                        "nwog_code": nw_c,
+                        "nwog_label": nw_l,
+                        "nwog_pure_bull": nw_pb,
+                        "nwog_mult": nw_m,
+                        "nwog_zone": nw_z,
                         "signal_drop": float(sig_stk_rets.loc[ticker]),
                         "rel_vol": rv_val,
                         "entry_price": p_entry,
