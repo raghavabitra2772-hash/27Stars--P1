@@ -792,6 +792,135 @@ with tab_live:
     else:
         st.info("Active selection allocates **100% to Cash / Liquid Fund** this month (due to 4+ green-month pause or strict 50-DMA cash shield).")
 
+    # Current-Month (MTD) Worst Losers & Best Gainers Live Tracker
+    mtd_all_df = live_res.get("mtd_all_df", pd.DataFrame())
+    if not mtd_all_df.empty:
+        mtd_mo = mtd_all_df["month_label"].iloc[0]
+        mtd_base = mtd_all_df["base_date"].iloc[0]
+        mtd_asof = mtd_all_df["as_of"].iloc[0]
+        n_gainers = int((mtd_all_df["mtd_ret"] > 0).sum())
+        n_losers = int((mtd_all_df["mtd_ret"] < 0).sum())
+        n_flat = int(len(mtd_all_df) - n_gainers - n_losers)
+        proj_volcap_tks = mtd_all_df.loc[mtd_all_df["in_projected_volcap"], "ticker"].tolist()
+
+        st.markdown(
+            f'<div class="section-header">Current-Month Live Movers ({mtd_mo}) — Worst Losers &amp; Best Gainers</div>',
+            unsafe_allow_html=True,
+        )
+        m_hdr_c1, m_hdr_c2 = st.columns([3.4, 1.0])
+        with m_hdr_c1:
+            st.caption(
+                f"Live Month-to-Date performance from prior month-end ({mtd_base}) through latest close ({mtd_asof}) · "
+                f"Breadth: {n_gainers} Gainers / {n_losers} Losers"
+                + (f" / {n_flat} Unchanged" if n_flat else "")
+                + (
+                    f" · Projected Next-Month VolCap Top {top_n}: {', '.join(proj_volcap_tks)}"
+                    if proj_volcap_tks
+                    else ""
+                )
+            )
+        with m_hdr_c2:
+            movers_n_opt = st.selectbox(
+                "Show Top N Movers",
+                options=[5, 10, 15, "All"],
+                index=1,
+                key="live_mtd_movers_n",
+                label_visibility="collapsed",
+            )
+
+        n_show = len(mtd_all_df) if movers_n_opt == "All" else int(movers_n_opt)
+        losers_df = mtd_all_df.sort_values("mtd_ret", ascending=True).head(n_show)
+        gainers_df = mtd_all_df.sort_values("mtd_ret", ascending=False).head(n_show)
+
+        mv_col1, mv_col2 = st.columns(2)
+        with mv_col1:
+            avg_l = float(losers_df["mtd_ret"].mean() * 100)
+            st.markdown(
+                f"**Worst Losers — Bottom {len(losers_df)} MTD** · Avg `{avg_l:+.2f}%`"
+            )
+            if live_key == "NIFTY_50":
+                disp_l = pd.DataFrame(
+                    {
+                        "#": losers_df["loser_rank"],
+                        "Ticker": losers_df["ticker"],
+                        "Sector": losers_df["sector"],
+                        "Price": losers_df["last_price"].round(2),
+                        "MTD Ret": (losers_df["mtd_ret"] * 100).round(2),
+                        "Prior Mo": (losers_df["prior_month_ret"] * 100).round(2),
+                        "RelVol": losers_df["rel_vol"].round(2),
+                        "Sector SMT (42D)": losers_df["smt_label"],
+                        "NWOG + Macro": losers_df["nwog_label"],
+                        "Next-Mo VolCap": np.where(losers_df["in_projected_volcap"], f"Top {top_n}", "—"),
+                    }
+                )
+                st.dataframe(
+                    disp_l.style.map(_style_pct, subset=["MTD Ret", "Prior Mo"])
+                    .map(_style_smt, subset=["Sector SMT (42D)", "NWOG + Macro"])
+                    .format(
+                        {"Price": "{:,.2f}", "MTD Ret": "{:+.2f}%", "Prior Mo": "{:+.2f}%", "RelVol": "{:.2f}×"},
+                        na_rep="—",
+                    ),
+                    width="stretch",
+                    hide_index=True,
+                )
+            else:
+                disp_l = pd.DataFrame(
+                    {
+                        "#": losers_df["loser_rank"],
+                        "Ticker": losers_df["ticker"],
+                        "Price": losers_df["last_price"].round(2),
+                        "MTD Ret": (losers_df["mtd_ret"] * 100).round(2),
+                        "Prior Mo": (losers_df["prior_month_ret"] * 100).round(2),
+                        "RelVol": losers_df["rel_vol"].round(2),
+                        "Next-Mo VolCap": np.where(losers_df["in_projected_volcap"], f"Top {top_n}", "—"),
+                    }
+                )
+                st.dataframe(
+                    disp_l.style.map(_style_pct, subset=["MTD Ret", "Prior Mo"]).format(
+                        {"Price": "{:,.2f}", "MTD Ret": "{:+.2f}%", "Prior Mo": "{:+.2f}%", "RelVol": "{:.2f}×"},
+                        na_rep="—",
+                    ),
+                    width="stretch",
+                    hide_index=True,
+                )
+
+        with mv_col2:
+            avg_g = float(gainers_df["mtd_ret"].mean() * 100)
+            st.markdown(
+                f"**Best Gainers — Top {len(gainers_df)} MTD** · Avg `{avg_g:+.2f}%`"
+            )
+            if live_key == "NIFTY_50":
+                disp_g = pd.DataFrame(
+                    {
+                        "#": gainers_df["gainer_rank"],
+                        "Ticker": gainers_df["ticker"],
+                        "Sector": gainers_df["sector"],
+                        "Price": gainers_df["last_price"].round(2),
+                        "MTD Ret": (gainers_df["mtd_ret"] * 100).round(2),
+                        "Prior Mo": (gainers_df["prior_month_ret"] * 100).round(2),
+                        "RelVol": gainers_df["rel_vol"].round(2),
+                    }
+                )
+            else:
+                disp_g = pd.DataFrame(
+                    {
+                        "#": gainers_df["gainer_rank"],
+                        "Ticker": gainers_df["ticker"],
+                        "Price": gainers_df["last_price"].round(2),
+                        "MTD Ret": (gainers_df["mtd_ret"] * 100).round(2),
+                        "Prior Mo": (gainers_df["prior_month_ret"] * 100).round(2),
+                        "RelVol": gainers_df["rel_vol"].round(2),
+                    }
+                )
+            st.dataframe(
+                disp_g.style.map(_style_pct, subset=["MTD Ret", "Prior Mo"]).format(
+                    {"Price": "{:,.2f}", "MTD Ret": "{:+.2f}%", "Prior Mo": "{:+.2f}%", "RelVol": "{:.2f}×"},
+                    na_rep="—",
+                ),
+                width="stretch",
+                hide_index=True,
+            )
+
     # Individual Leg Baskets: 0M, 1M Delayed, 2M Delayed, and Upcoming MTD Watchlist
     st.markdown(
         '<div class="section-header">Component Leg Baskets (0M · 1M Delayed · 2M Delayed) &amp; Upcoming Watchlist</div>',

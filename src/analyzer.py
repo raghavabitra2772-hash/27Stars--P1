@@ -1071,6 +1071,7 @@ def run_enhanced_monthly_strategy(
     delayed_2m_picks_df = pd.DataFrame()
     active_strategy_basket_df = pd.DataFrame()
     mtd_watchlist_df = pd.DataFrame()
+    mtd_all_df = pd.DataFrame()
     live_regime: dict = {}
 
     if n_rebal >= 5:
@@ -1211,6 +1212,53 @@ def run_enhanced_monthly_strategy(
             }
         )
 
+        # Full current-month (MTD) movers table for live tracking of worst losers & best gainers
+        mtd_sorted = mtd_rets.sort_values(ascending=True)
+        all_tks = mtd_sorted.index
+        n_all = len(all_tks)
+        if n_all > 0:
+            volcap_proj_picks = set(
+                _select_cohort_picks(mtd_rets, rv_latest, top_n_worst, "vol_cap")
+            )
+            all_rv_vals = (
+                rv_latest.reindex(all_tks).values
+                if rv_latest is not None
+                else np.full(n_all, np.nan)
+            )
+            all_smt_infos = [
+                get_stock_sector_smt_info(tk, latest_dt, constituents_close, sector_closes)
+                for tk in all_tks
+            ]
+            all_nw_infos = [
+                evaluate_nwog_macro_at_date(
+                    tk, latest_dt, float(constituents_close.loc[latest_dt, tk]), nwog_macro_zones
+                )
+                for tk in all_tks
+            ]
+            mtd_all_df = pd.DataFrame(
+                {
+                    "ticker": all_tks,
+                    "month_label": latest_dt.strftime("%Y-%m"),
+                    "base_date": last_end.strftime("%Y-%m-%d"),
+                    "as_of": latest_dt.strftime("%Y-%m-%d"),
+                    "loser_rank": np.arange(1, n_all + 1, dtype=int),
+                    "gainer_rank": np.arange(n_all, 0, -1, dtype=int),
+                    "sector": [x[0] for x in all_smt_infos],
+                    "smt_code": [x[1] for x in all_smt_infos],
+                    "smt_label": [x[2] for x in all_smt_infos],
+                    "smt_positive": [x[3] for x in all_smt_infos],
+                    "nwog_code": [x[0] for x in all_nw_infos],
+                    "nwog_label": [x[1] for x in all_nw_infos],
+                    "nwog_pure_bull": [x[2] for x in all_nw_infos],
+                    "nwog_zone": [x[4] for x in all_nw_infos],
+                    "last_price": constituents_close.loc[latest_dt].reindex(all_tks).values,
+                    "mtd_ret": mtd_sorted.values,
+                    "prior_month_ret": prev_m_rets.reindex(all_tks).values,
+                    "rel_vol": all_rv_vals,
+                    "in_projected_volcap": [tk in volcap_proj_picks for tk in all_tks],
+                }
+            )
+
     return {
         "monthly_df": monthly_df,
         "trades_df": trades_df,
@@ -1224,6 +1272,7 @@ def run_enhanced_monthly_strategy(
         "delayed_2m_picks_df": delayed_2m_picks_df,
         "active_strategy_basket_df": active_strategy_basket_df,
         "mtd_watchlist_df": mtd_watchlist_df,
+        "mtd_all_df": mtd_all_df,
     }
 
 
