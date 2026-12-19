@@ -302,10 +302,12 @@ def _load_parquet_snapshot(
     p_cls = snap_dir / f"{index_key}_{period}_close.parquet"
     p_vol = snap_dir / f"{index_key}_{period}_vol.parquet"
     if p_idx.exists() and p_cls.exists() and p_vol.exists():
-        idx_s = pd.read_parquet(p_idx)["index"].astype("float64")
+        idx_df = pd.read_parquet(p_idx)
+        idx_s = (idx_df["index"] if "index" in idx_df.columns else idx_df.iloc[:, 0]).astype("float64")
         cls_df = pd.read_parquet(p_cls).astype("float64")
         vol_df = pd.read_parquet(p_vol).astype("float64")
         cfg = INDICES[index_key]
+        idx_s.name = cfg.index_ticker
         dropped = [c for c in cfg.constituents if c not in cls_df.columns]
         return idx_s, cls_df, vol_df, dropped
     return None

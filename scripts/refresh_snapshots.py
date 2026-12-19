@@ -33,7 +33,7 @@ def refresh_index_snapshots() -> None:
             if idx.empty or const.empty:
                 print(f"  [WARN] Empty download for {key}, keeping existing snapshot.")
                 continue
-            idx.to_frame(name=INDICES[key].index_ticker).to_parquet(SNAP_DIR / f"{key}_5y_index.parquet")
+            idx.to_frame(name="index").to_parquet(SNAP_DIR / f"{key}_5y_index.parquet")
             const.to_parquet(SNAP_DIR / f"{key}_5y_close.parquet")
             vol.to_parquet(SNAP_DIR / f"{key}_5y_vol.parquet")
             print(
