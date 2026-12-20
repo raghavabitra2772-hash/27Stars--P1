@@ -1218,7 +1218,7 @@ def run_enhanced_monthly_strategy(
         n_all = len(all_tks)
         if n_all > 0:
             volcap_proj_picks = set(
-                _select_cohort_picks(mtd_rets, rv_latest, top_n_worst, "vol_cap")
+                _select_cohort_picks(mtd_rets, rv_latest, top_n_worst, "vol_capitulation")
             )
             all_rv_vals = (
                 rv_latest.reindex(all_tks).values
